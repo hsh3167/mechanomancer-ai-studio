@@ -3,15 +3,15 @@
 const store = {
   settings: {},
   cliStatus: { clis: {} },
-  agents: [],
+  projectProfiles: {},
+  agents: [], // global base agents with enabled state
   rooms: [],
   activeRoomId: null,
   tasks: [],
   files: [],
   selectedFilePath: null,
   selectedFileContent: '',
-  quickPrompts: [],
-  chatMode: 'debate', // 'roundtable' (1 round) | 'debate' (2 rounds)
+  chatMode: 'debate',
   isStreaming: false
 };
 
@@ -68,16 +68,14 @@ function renderMarkdown(text) {
         htmlParts.push('</ul>');
         inList = false;
       }
-      if (trimmed === '') {
-        htmlParts.push('');
-      } else {
+      if (trimmed !== '') {
         htmlParts.push(`<p>${line}</p>`);
       }
     }
   }
   if (inList) htmlParts.push('</ul>');
 
-  let joined = htmlParts.filter(Boolean).join('\n');
+  let joined = htmlParts.join('\n');
   codeBlocks.forEach((blockHtml, idx) => {
     joined = joined.replace(`@@CODEBLOCK_${idx}@@`, blockHtml);
   });
@@ -87,8 +85,7 @@ function renderMarkdown(text) {
 function formatTime(iso) {
   if (!iso) return '';
   try {
-    const d = new Date(iso);
-    return d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+    return new Date(iso).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
   } catch (_) {
     return '';
   }
@@ -98,9 +95,30 @@ function getActiveRoom() {
   return store.rooms.find((r) => r.id === store.activeRoomId) || store.rooms[0] || null;
 }
 
+function getActiveProfile() {
+  const room = getActiveRoom();
+  const pid = (room && room.profileId) || 'mechanomancer';
+  return store.projectProfiles[pid] || Object.values(store.projectProfiles)[0] || null;
+}
+
+function getEffectiveRoomAgents(room = getActiveRoom()) {
+  const pid = (room && room.profileId) || 'mechanomancer';
+  const prof = store.projectProfiles[pid] || {};
+  const overrides = (room && room.agentOverrides) || {};
+  return store.agents.map((base) => {
+    const profRole = (prof.roles && prof.roles[base.id]) || {};
+    const ov = overrides[base.id] || {};
+    return {
+      ...base,
+      badge: ov.badge || profRole.badge || 'AI Specialist',
+      rolePrompt: ov.rolePrompt || profRole.rolePrompt || ''
+    };
+  });
+}
+
 function getAgentMeta(agentId) {
   return (
-    store.agents.find((a) => a.id === agentId) || {
+    getEffectiveRoomAgents().find((a) => a.id === agentId) || {
       id: agentId,
       name: agentId,
       handle: `@${agentId}`,
@@ -111,24 +129,50 @@ function getAgentMeta(agentId) {
   );
 }
 
+function getActiveRoomTasks() {
+  const room = getActiveRoom();
+  if (!room) return [];
+  return store.tasks.filter((t) => !t.roomId || t.roomId === room.id);
+}
+
 /* Rendering */
+function populateProfileSelects() {
+  const profiles = Object.values(store.projectProfiles);
+  ['new-room-profile-select', 'setting-room-profile'].forEach((selectId) => {
+    const sel = $(selectId);
+    if (!sel) return;
+    sel.innerHTML = '';
+    profiles.forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.label;
+      sel.appendChild(opt);
+    });
+  });
+}
+
 function renderRooms() {
   const container = $('room-list');
   container.innerHTML = '';
   for (const room of store.rooms) {
+    const prof = store.projectProfiles[room.profileId] || {};
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `room-item ${room.id === store.activeRoomId ? 'active' : ''}`;
     btn.innerHTML = `
-      <div class="room-item-name">${escapeHtml(room.name)}</div>
-      <div class="room-item-meta">메시지 ${room.messages.length}개</div>
+      <div class="room-item-top">
+        <div class="room-item-name">${escapeHtml(room.name)}</div>
+        <span class="room-tag-pill">${escapeHtml(prof.shortTag || 'Project')}</span>
+      </div>
+      <div class="room-item-meta">${escapeHtml(room.topic || '')}</div>
     `;
-    btn.addEventListener('click', () => {
-      if (store.isStreaming) return;
+    btn.addEventListener('click', async () => {
+      if (store.isStreaming || room.id === store.activeRoomId) return;
       store.activeRoomId = room.id;
-      renderRooms();
-      renderActiveRoomHeader();
-      renderMessages();
+      store.selectedFilePath = null;
+      store.selectedFileContent = '';
+      renderAllForActiveRoom();
+      await loadFilesForActiveRoom();
     });
     container.appendChild(btn);
   }
@@ -137,8 +181,20 @@ function renderRooms() {
 function renderActiveRoomHeader() {
   const room = getActiveRoom();
   if (!room) return;
+  const prof = store.projectProfiles[room.profileId] || {};
   $('active-room-name').textContent = room.name;
-  $('active-room-topic').textContent = room.topic;
+  $('active-room-profile-badge').textContent = prof.shortTag || 'Custom Project';
+  $('active-room-topic').textContent = room.topic || '';
+
+  // Update quick mention chips with room-specific role hint
+  const eff = getEffectiveRoomAgents(room);
+  eff.forEach((a) => {
+    const chip = $(`chip-${a.id}`);
+    if (chip) {
+      const shortRole = (a.badge || '').split('·')[0].trim();
+      chip.textContent = `${a.handle} (${shortRole})`;
+    }
+  });
 }
 
 function renderAgents() {
@@ -146,8 +202,9 @@ function renderAgents() {
   container.innerHTML = '';
   const clis = (store.cliStatus && store.cliStatus.clis) || {};
   const execMode = store.settings.executionMode || 'auto';
+  const roomAgents = getEffectiveRoomAgents();
 
-  for (const agent of store.agents) {
+  for (const agent of roomAgents) {
     const cli = clis[agent.id] || {};
     const isLive = execMode !== 'demo_only' && Boolean(cli.installed);
 
@@ -161,7 +218,7 @@ function renderAgents() {
           <span class="agent-handle">${escapeHtml(agent.handle)}</span>
         </div>
         <label class="switch" title="단톡방 참여 켜기/끄기">
-          <input type="checkbox" ${agent.enabled ? 'checked' : ''} data-agent-toggle="${escapeHtml(agent.id)}" />
+          <input type="checkbox" ${agent.enabled ? 'checked' : ''} />
           <span class="slider"></span>
         </label>
       </div>
@@ -173,16 +230,15 @@ function renderAgents() {
       </div>
     `;
 
-    const checkbox = card.querySelector('input[type="checkbox"]');
-    checkbox.addEventListener('change', async (e) => {
-      agent.enabled = e.target.checked;
+    card.querySelector('input[type="checkbox"]').addEventListener('change', async (e) => {
+      const base = store.agents.find((a) => a.id === agent.id);
+      if (base) base.enabled = e.target.checked;
       renderAgents();
-      await saveSettings({ agents: store.agents });
+      await saveGlobalSettings({ agents: store.agents });
     });
 
     container.appendChild(card);
 
-    // Update modal badges too
     const modalBadge = $(`guide-status-${agent.id}`);
     if (modalBadge) {
       modalBadge.className = `cli-pill ${cli.installed ? 'live' : 'sim'}`;
@@ -196,8 +252,10 @@ function renderAgents() {
 function renderPresets() {
   const strip = $('preset-strip');
   strip.querySelectorAll('.preset-chip').forEach((n) => n.remove());
+  const prof = getActiveProfile();
+  const list = (prof && prof.quickPrompts) || [];
 
-  for (const preset of store.quickPrompts) {
+  for (const preset of list) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'preset-chip';
@@ -209,6 +267,35 @@ function renderPresets() {
       $('chat-input').focus();
     });
     strip.appendChild(btn);
+  }
+}
+
+function renderGuideTab() {
+  const room = getActiveRoom();
+  if (!room) return;
+  const isMechanomancer = room.profileId === 'mechanomancer';
+
+  $('guide-tab-label').textContent = isMechanomancer ? '1080×1920 규격' : '프로젝트 헌장';
+  $('guide-mechanomancer-view').style.display = isMechanomancer ? 'flex' : 'none';
+  $('guide-general-view').style.display = isMechanomancer ? 'none' : 'flex';
+
+  if (!isMechanomancer) {
+    $('guide-ws-box').textContent = `작업 폴더: ${room.workspaceDir || './workspace'}`;
+    $('guide-charter-text').textContent =
+      (room.systemBrief || '').trim() || '(자유 프로젝트 모드 — 특정 제약 없이 유연하게 협업합니다)';
+    const box = $('guide-roles-summary');
+    box.innerHTML = '';
+    getEffectiveRoomAgents(room).forEach((a) => {
+      const div = document.createElement('div');
+      div.className = 'role-edit-card';
+      div.innerHTML = `
+        <div style="font-size:12.5px;font-weight:700;color:${escapeHtml(a.color)}">
+          ● ${escapeHtml(a.name)} (${escapeHtml(a.handle)}) — ${escapeHtml(a.badge)}
+        </div>
+        <div style="font-size:11.5px;color:var(--ink-secondary)">${escapeHtml(a.rolePrompt)}</div>
+      `;
+      box.appendChild(div);
+    });
   }
 }
 
@@ -226,7 +313,7 @@ function createMessageDom(msg) {
     row.innerHTML = `
       <div class="msg-meta">
         <span class="msg-time">${formatTime(msg.timestamp)}</span>
-        <span class="msg-sender">${escapeHtml(msg.senderName || 'PD (나)')}</span>
+        <span class="msg-sender">${escapeHtml(msg.senderName || '나')}</span>
       </div>
       <div class="msg-bubble">${renderMarkdown(msg.content)}</div>
     `;
@@ -234,9 +321,7 @@ function createMessageDom(msg) {
   }
 
   const agentMeta = getAgentMeta(msg.agentId);
-  const roundBadge = msg.round
-    ? `<span class="msg-round-tag">Round ${msg.round}</span>`
-    : '';
+  const roundBadge = msg.round ? `<span class="msg-round-tag">Round ${msg.round}</span>` : '';
   const srcLabel =
     msg.source === 'live-cli'
       ? '<span class="msg-round-tag" style="color:var(--status-ok)">구독 CLI</span>'
@@ -261,11 +346,8 @@ function createMessageDom(msg) {
 
   const delegateBtn = row.querySelector('.delegate-inline-btn');
   if (delegateBtn) {
-    delegateBtn.addEventListener('click', () => {
-      openTaskFormFromMessage(msg);
-    });
+    delegateBtn.addEventListener('click', () => openTaskFormFromMessage(msg));
   }
-
   return row;
 }
 
@@ -277,15 +359,13 @@ function renderMessages() {
 
   let lastRound = null;
   for (const msg of room.messages) {
-    if (msg.role === 'user') {
-      lastRound = null;
-    }
+    if (msg.role === 'user') lastRound = null;
     if (msg.round && msg.round !== lastRound) {
       lastRound = msg.round;
       const divider = document.createElement('div');
       divider.className = 'round-divider';
       divider.textContent =
-        msg.round === 1 ? 'Round 1 · 각자 아이디어 & 초기 분석' : `Round ${msg.round} · 서로의 발언 비평 & 최종 합의`;
+        msg.round === 1 ? 'Round 1 · 각자 아이디어 & 초기 설계' : `Round ${msg.round} · 서로의 발언 비평 & 최종 합의`;
       stream.appendChild(divider);
     }
     stream.appendChild(createMessageDom(msg));
@@ -298,31 +378,50 @@ function openTaskFormFromMessage(msg) {
   const form = $('task-create-form');
   form.classList.remove('hidden');
 
-  const defaultExt = msg.agentId === 'gpt' ? 'xml' : msg.agentId === 'muse' ? 'py' : 'md';
-  const defaultName =
-    msg.agentId === 'gpt'
-      ? 'ep01-short/mujoco_sim.xml'
-      : msg.agentId === 'muse'
-        ? 'ep01-short/blender_scene.py'
-        : 'ep01-short/production_plan.md';
+  const room = getActiveRoom();
+  const pid = (room && room.profileId) || 'general';
+  let suggestedFile = 'docs/01_output.md';
+  if (pid === 'mechanomancer') {
+    suggestedFile =
+      msg.agentId === 'gpt'
+        ? '02_mujoco_sim.xml'
+        : msg.agentId === 'muse'
+          ? '03_blender_scene.py'
+          : '01_production_plan.md';
+  } else if (pid === 'software') {
+    suggestedFile =
+      msg.agentId === 'gpt'
+        ? 'src/core_module.js'
+        : msg.agentId === 'muse'
+          ? 'src/ui_view.html'
+          : 'docs/architecture.md';
+  } else if (pid === 'robotics') {
+    suggestedFile =
+      msg.agentId === 'gpt'
+        ? 'sim/kinematics_calc.py'
+        : msg.agentId === 'muse'
+          ? 'viz/digital_twin.html'
+          : 'specs/system_spec.md';
+  }
 
   $('task-assignee-select').value = msg.agentId || 'gemini';
-  $('task-title-input').value = `${msg.senderName} 제안 기반 쇼츠 산출물(.${defaultExt}) 제작`;
-  $('task-file-input').value = defaultName;
-  $('task-instruction-input').value = `다음 단톡방 발언을 실제 실행/활용 가능한 완성 파일로 작성해 저장해 주세요:\n\n${(
+  $('task-title-input').value = `${msg.senderName} 제안 기반 파일 제작`;
+  $('task-file-input').value = suggestedFile;
+  $('task-instruction-input').value = `다음 단톡방 발언을 실제 활용 가능한 완성 파일로 작성해 저장해 주세요:\n\n${(
     msg.content || ''
   ).slice(0, 600)}`;
   $('task-title-input').focus();
 }
 
 function renderTasks() {
-  $('task-count').textContent = String(store.tasks.length);
+  const roomTasks = getActiveRoomTasks();
+  $('task-count').textContent = String(roomTasks.length);
   const container = $('task-cards');
   container.innerHTML = '';
 
-  if (store.tasks.length === 0) {
+  if (roomTasks.length === 0) {
     container.innerHTML =
-      '<p style="font-size:12.5px;color:var(--ink-muted)">등록된 업무가 없습니다. [+ 새 업무]나 채팅 말풍선의 [+ 일 맡기기]를 눌러 추가하세요.</p>';
+      '<p style="font-size:12.5px;color:var(--ink-muted)">이 프로젝트 방에 등록된 업무가 없습니다. [+ 새 업무]나 채팅 말풍선의 [+ 일 맡기기]를 눌러 추가하세요.</p>';
     return;
   }
 
@@ -333,7 +432,7 @@ function renderTasks() {
     failed: '오류'
   };
 
-  for (const task of store.tasks) {
+  for (const task of roomTasks) {
     const agent = getAgentMeta(task.assignee);
     const card = document.createElement('div');
     card.className = 'task-card';
@@ -373,21 +472,24 @@ function renderTasks() {
       });
     }
     card.querySelector('.btn-del-task').addEventListener('click', () => deleteTask(task.id));
-
     container.appendChild(card);
   }
 }
 
 function renderFiles() {
+  const room = getActiveRoom();
   $('file-count').textContent = String(store.files.length);
-  $('workspace-dir-label').textContent = `저장 폴더: ${store.settings.workspaceDir || './workspace'}`;
+  $('workspace-dir-label').textContent = `이 방의 작업 폴더: ${(room && room.workspaceDir) || './workspace'}`;
 
   const list = $('file-list');
   list.innerHTML = '';
 
   if (store.files.length === 0) {
     list.innerHTML =
-      '<p style="font-size:12px;color:var(--ink-muted)">아직 생성된 산출물 파일이 없습니다. [업무 분담] 탭에서 [전체 실행]을 눌러 보세요!</p>';
+      '<p style="font-size:12px;color:var(--ink-muted)">아직 생성된 파일이 없습니다. [업무 분담] 탭에서 [전체 실행]을 눌러 보세요!</p>';
+    $('preview-file-name').textContent = '파일을 선택하거나 업무를 실행하세요';
+    $('preview-file-body').textContent =
+      '이 프로젝트 단톡방에서 AI에게 일을 맡기고 [실행]을 누르면 지정된 로컬 폴더에 파일이 생성됩니다.';
     return;
   }
 
@@ -405,9 +507,38 @@ function renderFiles() {
   }
 }
 
+function renderAllForActiveRoom() {
+  renderRooms();
+  renderActiveRoomHeader();
+  renderAgents();
+  renderPresets();
+  renderMessages();
+  renderTasks();
+  renderFiles();
+  renderGuideTab();
+}
+
+async function loadFilesForActiveRoom() {
+  const room = getActiveRoom();
+  if (!room) return;
+  const res = await fetch(`/api/files?roomId=${encodeURIComponent(room.id)}`);
+  const data = await res.json();
+  if (res.ok) {
+    store.files = data.files || [];
+    renderFiles();
+    if (store.files.length > 0) {
+      await selectAndLoadFile(store.files[0].path);
+    }
+  }
+}
+
 async function selectAndLoadFile(relPath) {
+  const room = getActiveRoom();
+  if (!room) return;
   try {
-    const res = await fetch(`/api/files/content?path=${encodeURIComponent(relPath)}`);
+    const res = await fetch(
+      `/api/files/content?roomId=${encodeURIComponent(room.id)}&path=${encodeURIComponent(relPath)}`
+    );
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '파일 읽기 실패');
     store.selectedFilePath = data.path;
@@ -419,6 +550,58 @@ async function selectAndLoadFile(relPath) {
     $('preview-file-name').textContent = '파일 열기 오류';
     $('preview-file-body').textContent = err.message;
   }
+}
+
+/* Room Settings Modal Helpers */
+function renderRoleEditorsInModal(rolesObj) {
+  const box = $('setting-agent-roles-box');
+  box.innerHTML = '';
+  store.agents.forEach((base) => {
+    const r = (rolesObj && rolesObj[base.id]) || { badge: '', rolePrompt: '' };
+    const card = document.createElement('div');
+    card.className = 'role-edit-card';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <strong style="font-size:12.5px;color:${escapeHtml(base.color)}">● ${escapeHtml(base.name)} (${escapeHtml(base.handle)})</strong>
+        <input
+          type="text"
+          class="text-input"
+          style="max-width:68%"
+          data-role-badge="${escapeHtml(base.id)}"
+          value="${escapeHtml(r.badge || '')}"
+          placeholder="역할 요약 배지"
+        />
+      </div>
+      <textarea
+        class="area-input"
+        rows="2"
+        data-role-prompt="${escapeHtml(base.id)}"
+        placeholder="이 프로젝트에서 맡을 세부 지침"
+      >${escapeHtml(r.rolePrompt || '')}</textarea>
+    `;
+    box.appendChild(card);
+  });
+}
+
+function openRoomSettingsModal() {
+  const room = getActiveRoom();
+  if (!room) return;
+  $('setting-room-profile').value = room.profileId || 'general';
+  $('setting-exec-mode').value = store.settings.executionMode || 'auto';
+  $('setting-reset-tasks').checked = false;
+  $('setting-room-name').value = room.name || '';
+  $('setting-room-topic').value = room.topic || '';
+  $('setting-workspace-dir').value = room.workspaceDir || '';
+  $('setting-system-brief').value = room.systemBrief || '';
+
+  const currentRoles = {};
+  getEffectiveRoomAgents(room).forEach((a) => {
+    currentRoles[a.id] = { badge: a.badge, rolePrompt: a.rolePrompt };
+  });
+  renderRoleEditorsInModal(currentRoles);
+
+  $('btn-delete-room').style.visibility = store.rooms.length > 1 ? 'visible' : 'hidden';
+  $('modal-settings').classList.remove('hidden');
 }
 
 /* Actions */
@@ -496,7 +679,7 @@ async function sendGroupChatMessage(rawText) {
         divider.className = 'round-divider';
         divider.textContent =
           payload.round === 1
-            ? 'Round 1 · 각자 아이디어 & 초기 분석'
+            ? 'Round 1 · 각자 아이디어 & 초기 설계'
             : `Round ${payload.round} · 서로의 발언 비평 & 최종 합의`;
         streamEl.appendChild(divider);
         streamEl.scrollTop = streamEl.scrollHeight;
@@ -595,10 +778,13 @@ async function runSingleTask(taskId) {
 
 async function runAllTasks() {
   const btn = $('btn-run-all-tasks');
+  const roomTasks = getActiveRoomTasks();
+  if (roomTasks.length === 0) return;
+
   btn.disabled = true;
   btn.textContent = '순차 실행 중...';
   try {
-    for (const task of [...store.tasks]) {
+    for (const task of roomTasks) {
       await runSingleTask(task.id);
     }
     switchWorkbenchTab('files');
@@ -615,13 +801,15 @@ async function deleteTask(taskId) {
 }
 
 async function refreshCliStatus() {
-  const res = await fetch('/api/status');
+  const room = getActiveRoom();
+  const q = room ? `?roomId=${encodeURIComponent(room.id)}` : '';
+  const res = await fetch(`/api/status${q}`);
   const data = await res.json();
   store.cliStatus = data;
   renderAgents();
 }
 
-async function saveSettings(partial) {
+async function saveGlobalSettings(partial) {
   const res = await fetch('/api/settings', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -632,9 +820,7 @@ async function saveSettings(partial) {
     store.settings = data.settings;
     store.agents = data.agents;
     store.cliStatus = data.cliStatus;
-    store.files = data.files || store.files;
     renderAgents();
-    renderFiles();
   }
 }
 
@@ -643,20 +829,15 @@ async function bootstrap() {
   const data = await res.json();
   store.settings = data.settings || {};
   store.cliStatus = data.cliStatus || { clis: {} };
+  store.projectProfiles = data.projectProfiles || {};
   store.agents = data.agents || [];
   store.rooms = data.rooms || [];
   store.activeRoomId = store.rooms[0] ? store.rooms[0].id : null;
   store.tasks = data.tasks || [];
   store.files = data.files || [];
-  store.quickPrompts = data.quickPrompts || [];
 
-  renderRooms();
-  renderActiveRoomHeader();
-  renderAgents();
-  renderPresets();
-  renderMessages();
-  renderTasks();
-  renderFiles();
+  populateProfileSelects();
+  renderAllForActiveRoom();
 
   if (store.files.length > 0) {
     await selectAndLoadFile(store.files[0].path);
@@ -667,11 +848,9 @@ async function bootstrap() {
 document.addEventListener('DOMContentLoaded', () => {
   bootstrap();
 
-  // Mode buttons
   $('mode-roundtable').addEventListener('click', () => setChatMode('roundtable'));
   $('mode-debate').addEventListener('click', () => setChatMode('debate'));
 
-  // Mention chips
   document.querySelectorAll('.mention-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
       const input = $('chat-input');
@@ -681,7 +860,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
-  // Chat submit & Enter key
   $('chat-form').addEventListener('submit', (e) => {
     e.preventDefault();
     sendGroupChatMessage($('chat-input').value);
@@ -694,7 +872,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Clear chat
   $('btn-clear-chat').addEventListener('click', async () => {
     const room = getActiveRoom();
     if (!room || store.isStreaming) return;
@@ -708,12 +885,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Workbench tabs
   document.querySelectorAll('.wb-tab').forEach((tab) => {
     tab.addEventListener('click', () => switchWorkbenchTab(tab.dataset.tab));
   });
 
-  // Task Form
   $('btn-toggle-task-form').addEventListener('click', () => {
     $('task-create-form').classList.toggle('hidden');
   });
@@ -739,7 +914,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (res.ok && data.task) {
       store.tasks.unshift(data.task);
       $('task-create-form').reset();
-      $('task-file-input').value = 'ep01-short/04_custom_output.md';
+      $('task-file-input').value = 'docs/04_custom_output.md';
       $('task-create-form').classList.add('hidden');
       renderTasks();
     }
@@ -747,15 +922,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('btn-run-all-tasks').addEventListener('click', runAllTasks);
 
-  // Files actions
-  $('btn-refresh-files').addEventListener('click', async () => {
-    const res = await fetch('/api/files');
-    const data = await res.json();
-    if (res.ok) {
-      store.files = data.files || [];
-      renderFiles();
-    }
-  });
+  $('btn-refresh-files').addEventListener('click', loadFilesForActiveRoom);
 
   $('btn-copy-file').addEventListener('click', async () => {
     if (!store.selectedFileContent) return;
@@ -781,29 +948,99 @@ document.addEventListener('DOMContentLoaded', () => {
     refreshCliStatus();
     $('modal-cli-guide').classList.remove('hidden');
   });
-
   $('btn-recheck-in-modal').addEventListener('click', refreshCliStatus);
   $('btn-refresh-cli').addEventListener('click', refreshCliStatus);
 
-  $('btn-open-settings').addEventListener('click', () => {
-    $('setting-exec-mode').value = store.settings.executionMode || 'auto';
-    $('setting-workspace-dir').value = store.settings.workspaceDir || '';
-    $('setting-system-brief').value = store.settings.systemBrief || '';
-    $('modal-settings').classList.remove('hidden');
+  $('btn-open-settings').addEventListener('click', openRoomSettingsModal);
+  $('btn-top-room-settings').addEventListener('click', openRoomSettingsModal);
+  $('btn-edit-from-guide').addEventListener('click', openRoomSettingsModal);
+
+  // When changing team profile dropdown inside Room Settings Modal, auto-fill roles & charter!
+  $('setting-room-profile').addEventListener('change', (e) => {
+    const prof = store.projectProfiles[e.target.value];
+    if (!prof) return;
+    $('setting-system-brief').value = prof.systemBrief || '';
+    $('setting-room-topic').value = prof.defaultTopic || '';
+    renderRoleEditorsInModal(prof.roles);
   });
 
   $('btn-save-settings').addEventListener('click', async () => {
-    await saveSettings({
-      executionMode: $('setting-exec-mode').value,
-      workspaceDir: $('setting-workspace-dir').value,
-      systemBrief: $('setting-system-brief').value
+    const room = getActiveRoom();
+    if (!room) return;
+
+    const agentOverrides = {};
+    store.agents.forEach((base) => {
+      const badgeEl = document.querySelector(`[data-role-badge="${base.id}"]`);
+      const promptEl = document.querySelector(`[data-role-prompt="${base.id}"]`);
+      agentOverrides[base.id] = {
+        badge: badgeEl ? badgeEl.value.trim() : '',
+        rolePrompt: promptEl ? promptEl.value.trim() : ''
+      };
     });
-    $('modal-settings').classList.add('hidden');
+
+    await saveGlobalSettings({
+      executionMode: $('setting-exec-mode').value
+    });
+
+    const res = await fetch(`/api/rooms/${encodeURIComponent(room.id)}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: $('setting-room-name').value,
+        topic: $('setting-room-topic').value,
+        profileId: $('setting-room-profile').value,
+        workspaceDir: $('setting-workspace-dir').value,
+        systemBrief: $('setting-system-brief').value,
+        agentOverrides,
+        resetTasksToProfile: $('setting-reset-tasks').checked
+      })
+    });
+    const data = await res.json();
+    if (res.ok && data.room) {
+      const rIdx = store.rooms.findIndex((r) => r.id === room.id);
+      if (rIdx !== -1) store.rooms[rIdx] = data.room;
+      if (Array.isArray(data.tasks)) store.tasks = data.tasks;
+      if (Array.isArray(data.files)) store.files = data.files;
+      renderAllForActiveRoom();
+      $('modal-settings').classList.add('hidden');
+    } else {
+      alert(data.error || '방 설정 저장 실패');
+    }
   });
 
+  $('btn-delete-room').addEventListener('click', async () => {
+    const room = getActiveRoom();
+    if (!room || store.rooms.length <= 1) return;
+    if (!confirm(`"${room.name}" 단톡방 목록을 삭제할까요? (디스크에 생성된 작업 파일은 삭제되지 않습니다)`)) return;
+
+    const res = await fetch(`/api/rooms/${encodeURIComponent(room.id)}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (res.ok) {
+      store.rooms = data.rooms;
+      store.tasks = data.tasks;
+      store.activeRoomId = data.activeRoomId;
+      store.files = data.files || [];
+      renderAllForActiveRoom();
+      $('modal-settings').classList.add('hidden');
+    }
+  });
+
+  // New Room Creation Modal
   $('btn-new-room').addEventListener('click', () => {
+    const prof = store.projectProfiles.software || Object.values(store.projectProfiles)[0];
+    if (prof) {
+      $('new-room-profile-select').value = prof.id;
+      $('new-room-topic-input').value = prof.defaultTopic || '';
+    }
     $('modal-new-room').classList.remove('hidden');
     $('new-room-name-input').focus();
+  });
+
+  $('new-room-profile-select').addEventListener('change', (e) => {
+    const prof = store.projectProfiles[e.target.value];
+    if (prof) {
+      $('new-room-topic-input').value = prof.defaultTopic || '';
+    }
   });
 
   $('new-room-form').addEventListener('submit', async (e) => {
@@ -812,19 +1049,26 @@ document.addEventListener('DOMContentLoaded', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        profileId: $('new-room-profile-select').value,
         name: $('new-room-name-input').value,
-        topic: $('new-room-topic-input').value
+        topic: $('new-room-topic-input').value,
+        workspaceDir: $('new-room-ws-input').value,
+        seedTasks: $('new-room-seed-tasks').checked
       })
     });
     const data = await res.json();
     if (res.ok && data.room) {
       store.rooms.unshift(data.room);
       store.activeRoomId = data.room.id;
+      if (Array.isArray(data.tasks)) store.tasks = data.tasks;
+      store.files = data.files || [];
+      store.selectedFilePath = null;
+      store.selectedFileContent = '';
       $('new-room-form').reset();
       $('modal-new-room').classList.add('hidden');
-      renderRooms();
-      renderActiveRoomHeader();
-      renderMessages();
+      renderAllForActiveRoom();
+    } else {
+      alert(data.error || '단톡방 생성 실패');
     }
   });
 

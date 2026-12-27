@@ -190,6 +190,13 @@ button {
   font-weight: 600;
 }
 
+.room-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .room-item-name {
   font-size: 13px;
   color: var(--ink-primary);
@@ -198,10 +205,40 @@ button {
   text-overflow: ellipsis;
 }
 
+.room-tag-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .room-item-meta {
   font-size: 11px;
   color: var(--ink-muted);
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.role-edit-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.role-edit-card {
+  padding: 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-chat);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 
 /* Agent Roster Cards */

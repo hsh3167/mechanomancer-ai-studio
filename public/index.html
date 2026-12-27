@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mechanomancer AI Studio — 구독형 AI 단체톡방 & 쇼츠 제작소</title>
+  <title>AI Collaboration Studio — 구독형 AI 단체톡방 &amp; 멀티 프로젝트 제작소</title>
   <meta
     name="description"
-    content="추가 API 비용 없이 내가 구독 중인 ChatGPT(Codex), Gemini(Antigravity), Meta Muse를 한 단톡방에 모아 유튜브 쇼츠 기획을 토론하고 Blender/MuJoCo 제작 업무를 분담하는 로컬 스튜디오"
+    content="추가 API 비용 없이 내가 구독 중인 ChatGPT(Codex), Gemini(Antigravity), Meta Muse를 한 단톡방에 모아 유튜브 쇼츠, 코딩/웹/게임, 로봇 설계, 기획 프로젝트를 토론하고 파일 제작 업무를 분담하는 로컬 스튜디오"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -18,8 +18,8 @@
 </head>
 <body>
   <div class="studio-shell">
-    <!-- LEFT SIDEBAR: Rooms & Subscribed AI Members -->
-    <aside class="left-rail" aria-label="스튜디오 채널 및 AI 팀원">
+    <!-- LEFT SIDEBAR: Multi-Project Rooms & Subscribed AI Members -->
+    <aside class="left-rail" aria-label="프로젝트 단톡방 및 구독 AI 팀원">
       <header class="brand-header">
         <h1>
           <span class="brand-mark" aria-hidden="true">
@@ -27,35 +27,35 @@
             <span class="m-teal"></span>
             <span class="m-gold"></span>
           </span>
-          Mechanomancer Studio
+          AI Collab Studio
         </h1>
-        <p class="brand-subtitle">내 구독 AI 단체톡방 &amp; 업무 분담 (API 0원)</p>
+        <p class="brand-subtitle">내 구독 AI 단체톡방 · 멀티 프로젝트 (API 0원)</p>
       </header>
 
       <div class="rail-scroll">
         <section aria-labelledby="rooms-heading">
           <div class="rail-section-head">
-            <span id="rooms-heading" class="rail-section-title">에피소드 단톡방</span>
-            <button id="btn-new-room" class="icon-text-btn" type="button">+ 새 단톡방</button>
+            <span id="rooms-heading" class="rail-section-title">프로젝트 단톡방</span>
+            <button id="btn-new-room" class="icon-text-btn" type="button">+ 새 프로젝트 방</button>
           </div>
           <div id="room-list" class="room-list"></div>
         </section>
 
         <section aria-labelledby="agents-heading">
           <div class="rail-section-head">
-            <span id="agents-heading" class="rail-section-title">참여 중인 구독 AI (3)</span>
-            <button id="btn-refresh-cli" class="icon-text-btn" type="button">상태 새로고침</button>
+            <span id="agents-heading" class="rail-section-title">이 방의 AI 역할 (3)</span>
+            <button id="btn-refresh-cli" class="icon-text-btn" type="button">CLI 감지</button>
           </div>
           <div id="agent-list" class="agent-list"></div>
         </section>
       </div>
 
       <footer class="rail-footer">
+        <button id="btn-open-settings" class="secondary-btn" type="button">
+          이 방의 작업 폴더 &amp; AI 역할 편집
+        </button>
         <button id="btn-open-cli-guide" class="secondary-btn" type="button">
           Windows 구독 CLI 1분 연결 가이드
-        </button>
-        <button id="btn-open-settings" class="secondary-btn" type="button">
-          작업 폴더 &amp; AI 역할 설정
         </button>
       </footer>
     </aside>
@@ -64,7 +64,10 @@
     <main class="chat-stage">
       <header class="chat-topbar">
         <div class="room-heading">
-          <h2 id="active-room-name">#ep01-신작-쇼츠-기획회의</h2>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <h2 id="active-room-name">#ep01-신작-쇼츠-기획회의</h2>
+            <span id="active-room-profile-badge" class="room-tag-pill">YouTube Shorts</span>
+          </div>
           <p id="active-room-topic">Mechanomancer Shorts (RM / HM) 기획·물리·3D 단톡방</p>
         </div>
 
@@ -77,12 +80,13 @@
               2라운드 끝장토론
             </button>
           </div>
+          <button id="btn-top-room-settings" class="ghost-btn" type="button">폴더·역할 변경</button>
           <button id="btn-clear-chat" class="ghost-btn" type="button">대화 비우기</button>
         </div>
       </header>
 
-      <div id="preset-strip" class="preset-strip" aria-label="Mechanomancer 원클릭 회의 주제">
-        <span class="preset-label">쇼츠 회의 프리셋:</span>
+      <div id="preset-strip" class="preset-strip" aria-label="프로젝트별 원클릭 회의 프리셋">
+        <span class="preset-label">회의 프리셋:</span>
       </div>
 
       <section id="messages-stream" class="messages-stream" aria-live="polite"></section>
@@ -91,14 +95,14 @@
         <div class="mention-bar">
           <span class="mention-hint">빠른 호출:</span>
           <button class="mention-chip" type="button" data-mention="@전체 ">@전체 (전원 토론)</button>
-          <button class="mention-chip" type="button" data-mention="@gemini " style="color: var(--mm-teal)">
-            @gemini (기획·세이프존)
+          <button id="chip-gemini" class="mention-chip" type="button" data-mention="@gemini " style="color: var(--mm-teal)">
+            @gemini
           </button>
-          <button class="mention-chip" type="button" data-mention="@gpt " style="color: var(--mm-orange)">
-            @gpt (기구·MuJoCo·대본)
+          <button id="chip-gpt" class="mention-chip" type="button" data-mention="@gpt " style="color: var(--mm-orange)">
+            @gpt
           </button>
-          <button class="mention-chip" type="button" data-mention="@muse " style="color: var(--mm-gold)">
-            @muse (Blender 3D·사운드)
+          <button id="chip-muse" class="mention-chip" type="button" data-mention="@muse " style="color: var(--mm-gold)">
+            @muse
           </button>
         </div>
 
@@ -106,14 +110,14 @@
           <textarea
             id="chat-input"
             class="composer-input"
-            placeholder="단톡방에 안건을 던지세요. (예: 중세 도개교 역회전 브레이크 쇼츠를 Mode B로 만들자. 각자 기획·물리·3D 연출안 내고 토론해줘!)"
+            placeholder="이 프로젝트 단톡방에 안건을 던지세요. (Enter 전송, Shift+Enter 줄바꿈)"
           ></textarea>
           <button id="btn-send-chat" class="primary-send-btn" type="submit">단톡 전송</button>
         </form>
       </footer>
     </main>
 
-    <!-- RIGHT WORKBENCH: Task Delegation, Workspace Files & 1080x1920 Safe-Zone Checker -->
+    <!-- RIGHT WORKBENCH: Room Tasks, Room Workspace Files & Dynamic Spec/Charter Tab -->
     <aside class="right-workbench" aria-label="업무 분담 및 제작 워크벤치">
       <nav class="workbench-tabs" role="tablist">
         <button id="tab-btn-tasks" class="wb-tab active" type="button" data-tab="tasks">
@@ -122,15 +126,15 @@
         <button id="tab-btn-files" class="wb-tab" type="button" data-tab="files">
           산출물 파일 (<span id="file-count">0</span>)
         </button>
-        <button id="tab-btn-safezone" class="wb-tab" type="button" data-tab="safezone">
-          1080×1920 규격
+        <button id="tab-btn-guide" class="wb-tab" type="button" data-tab="guide">
+          <span id="guide-tab-label">1080×1920 규격</span>
         </button>
       </nav>
 
-      <!-- TAB 1: Tasks -->
+      <!-- TAB 1: Room-Scoped Tasks -->
       <section id="pane-tasks" class="wb-pane active" aria-labelledby="tab-btn-tasks">
         <div class="wb-toolbar">
-          <span class="wb-toolbar-title">AI별 제작 업무 보드</span>
+          <span class="wb-toolbar-title">이 방의 AI 업무 보드</span>
           <div style="display: flex; gap: 6px">
             <button id="btn-toggle-task-form" class="ghost-btn" type="button">+ 새 업무</button>
             <button id="btn-run-all-tasks" class="small-dark-btn" type="button">전체 실행</button>
@@ -144,7 +148,7 @@
               id="task-title-input"
               class="text-input"
               type="text"
-              placeholder="예: 안전벨트 관성 폴 Blender 컷어웨이 스크립트 작성"
+              placeholder="예: 핵심 모듈 코드 또는 기획 문서 작성"
               required
             />
           </div>
@@ -158,12 +162,12 @@
               </select>
             </div>
             <div>
-              <label class="field-label" for="task-file-input">저장 파일 경로</label>
+              <label class="field-label" for="task-file-input">저장 파일 경로 (작업폴더 기준)</label>
               <input
                 id="task-file-input"
                 class="text-input"
                 type="text"
-                value="ep01-short/04_custom_output.md"
+                value="docs/04_custom_output.md"
                 required
               />
             </div>
@@ -186,10 +190,10 @@
         <div id="task-cards" class="task-cards"></div>
       </section>
 
-      <!-- TAB 2: Workspace Files -->
+      <!-- TAB 2: Room-Scoped Workspace Files -->
       <section id="pane-files" class="wb-pane" aria-labelledby="tab-btn-files">
         <div class="wb-toolbar">
-          <span class="wb-toolbar-title">로컬 작업 폴더 산출물</span>
+          <span class="wb-toolbar-title">이 방의 작업 폴더 산출물</span>
           <button id="btn-refresh-files" class="ghost-btn" type="button">새로고침</button>
         </div>
         <div id="workspace-dir-label" class="ws-path-box"></div>
@@ -203,79 +207,81 @@
               <button id="btn-download-file" class="ghost-btn" type="button">다운로드</button>
             </div>
           </div>
-          <pre id="preview-file-body" class="file-preview-body">우측 [업무 분담] 탭에서 AI에게 일을 맡기고 [실행]을 누르면 내 PC 작업 폴더에 대본(.md), MuJoCo(.xml), Blender(.py) 파일이 실제 생성됩니다.</pre>
+          <pre id="preview-file-body" class="file-preview-body">우측 [업무 분담] 탭에서 AI에게 일을 맡기고 [실행]을 누르면 이 단톡방에 연결된 내 PC 프로젝트 폴더에 파일이 실제 생성됩니다.</pre>
         </div>
       </section>
 
-      <!-- TAB 3: Mechanomancer 1080x1920 Safe-Zone & Checklist -->
-      <section id="pane-safezone" class="wb-pane" aria-labelledby="tab-btn-safezone">
-        <div class="wb-toolbar">
-          <span class="wb-toolbar-title">Mechanomancer 1080×1920 레이아웃</span>
-        </div>
-
-        <div class="safezone-stage">
-          <div class="phone-canvas" aria-label="1080x1920 유튜브 쇼츠 금지구역 다이어그램">
-            <div class="dz-top">금지 y=0..140</div>
-            <div class="sz-hud">HUD y=150..300</div>
-            <div class="sz-hero">
-              3D 메커니즘 &amp; 콜아웃<br />
-              x=60..880<br />
-              y=280..1240<br />
-              (1:1 테두리 금지)
-            </div>
-            <div class="dz-right">우측 아이콘 금지 x&gt;890</div>
-            <div class="sz-caption">자막 y=1260..1440</div>
-            <div class="dz-bottom">하단 메타/탐색바 금지<br />y=1470..1920</div>
+      <!-- TAB 3: Dynamic Guide (Mechanomancer 1080x1920 Safe-Zone OR Project Charter & Roles Overview) -->
+      <section id="pane-guide" class="wb-pane" aria-labelledby="tab-btn-guide">
+        <!-- View A: Mechanomancer Shorts Safe-Zone -->
+        <div id="guide-mechanomancer-view" style="display: flex; flex-direction: column; gap: 14px">
+          <div class="wb-toolbar">
+            <span class="wb-toolbar-title">Mechanomancer 1080×1920 레이아웃</span>
           </div>
 
-          <div class="palette-legend">
-            <div class="rail-section-title">기능별 필수 컬러 코딩</div>
-            <div class="swatch-row">
-              <span class="swatch-box" style="background: #d95d24"></span>
-              <span><strong>Orange</strong> — 구동부 / 힘 원천</span>
+          <div class="safezone-stage">
+            <div class="phone-canvas" aria-label="1080x1920 유튜브 쇼츠 금지구역 다이어그램">
+              <div class="dz-top">금지 y=0..140</div>
+              <div class="sz-hud">HUD y=150..300</div>
+              <div class="sz-hero">
+                3D 메커니즘 &amp; 콜아웃<br />
+                x=60..880<br />
+                y=280..1240<br />
+                (1:1 테두리 금지)
+              </div>
+              <div class="dz-right">우측 아이콘 금지 x&gt;890</div>
+              <div class="sz-caption">자막 y=1260..1440</div>
+              <div class="dz-bottom">하단 메타/탐색바 금지<br />y=1470..1920</div>
             </div>
-            <div class="swatch-row">
-              <span class="swatch-box" style="background: #0e7c86"></span>
-              <span><strong>Teal</strong> — 피동 기어 / 홀더</span>
+
+            <div class="palette-legend">
+              <div class="rail-section-title">기능별 필수 컬러 코딩</div>
+              <div class="swatch-row">
+                <span class="swatch-box" style="background: #d95d24"></span>
+                <span><strong>Orange</strong> — 구동부 / 힘 원천</span>
+              </div>
+              <div class="swatch-row">
+                <span class="swatch-box" style="background: #0e7c86"></span>
+                <span><strong>Teal</strong> — 피동 기어 / 홀더</span>
+              </div>
+              <div class="swatch-row">
+                <span class="swatch-box" style="background: #c88a12"></span>
+                <span><strong>Gold</strong> — 추적 히어로 부품</span>
+              </div>
+              <div class="swatch-row">
+                <span class="swatch-box" style="background: #dcd8cd; border: 1px solid #999"></span>
+                <span><strong>Matte Stone</strong> — 하우징/석재</span>
+              </div>
+              <div style="margin-top: 6px; font-size: 11.5px; color: var(--ink-secondary)">
+                <strong>런타임 규격:</strong><br />
+                • Mode A: 28–38s (75–105 EN words)<br />
+                • Mode B: 48–58s (120–150 EN words)
+              </div>
             </div>
-            <div class="swatch-row">
-              <span class="swatch-box" style="background: #c88a12"></span>
-              <span><strong>Gold</strong> — 추적 히어로 부품</span>
-            </div>
-            <div class="swatch-row">
-              <span class="swatch-box" style="background: #dcd8cd; border: 1px solid #999"></span>
-              <span><strong>Matte Stone</strong> — 하우징/석재</span>
-            </div>
-            <div style="margin-top: 6px; font-size: 11.5px; color: var(--ink-secondary)">
-              <strong>런타임 규격:</strong><br />
-              • Mode A: 28–38s (75–105 EN words)<br />
-              • Mode B: 48–58s (120–150 EN words)
-            </div>
+          </div>
+
+          <div class="checklist-box">
+            <div class="rail-section-title">사전 렌더링 5대 검증 체크리스트</div>
+            <label class="check-item"><input type="checkbox" checked /><span>2D 블록도/순서도 슬라이드 0장 (100% 3D 인시투 단면)</span></label>
+            <label class="check-item"><input type="checkbox" checked /><span>첫 2초 내 4대 훅 질문 + 0.5초 폴리 사운드(+2~3dB)</span></label>
+            <label class="check-item"><input type="checkbox" checked /><span>1:1 내부 테두리 제거 &amp; Orange/Teal/Gold + 1~3단어 콜아웃</span></label>
+            <label class="check-item"><input type="checkbox" checked /><span>금지구역(y&lt;140, y&gt;1470, x&gt;890 아이콘) 침범 0px</span></label>
+            <label class="check-item"><input type="checkbox" checked /><span>끝 4초 홍보/면책 음성 제거 &amp; 첫 프레임 매치컷 무한루프</span></label>
           </div>
         </div>
 
-        <div class="checklist-box">
-          <div class="rail-section-title">사전 렌더링 5대 검증 체크리스트</div>
-          <label class="check-item">
-            <input type="checkbox" checked />
-            <span>2D 블록도/순서도 슬라이드 0장 (100% 3D 인시투 화살표·단면만 사용)</span>
-          </label>
-          <label class="check-item">
-            <input type="checkbox" checked />
-            <span>첫 2초 내 4대 훅 질문 + 0.5초 물리 폴리 사운드(+2~3dB) 배치</span>
-          </label>
-          <label class="check-item">
-            <input type="checkbox" checked />
-            <span>1:1 정사각형 내부 프레임 제거 &amp; Orange/Teal/Gold + 1~3단어 콜아웃</span>
-          </label>
-          <label class="check-item">
-            <input type="checkbox" checked />
-            <span>금지구역(y&lt;140, y&gt;1470, x&gt;890 우측 아이콘) 텍스트 침범 0px</span>
-          </label>
-          <label class="check-item">
-            <input type="checkbox" checked />
-            <span>끝 4초 홍보/면책 음성 0초 &amp; 00:00.0 첫 프레임 매치컷 무한루프</span>
-          </label>
+        <!-- View B: General / Software / Robotics Project Overview -->
+        <div id="guide-general-view" style="display: none; flex-direction: column; gap: 12px">
+          <div class="wb-toolbar">
+            <span class="wb-toolbar-title">현재 방의 프로젝트 헌장 &amp; 팀 구성</span>
+            <button id="btn-edit-from-guide" class="ghost-btn" type="button">편집</button>
+          </div>
+          <div id="guide-ws-box" class="ws-path-box"></div>
+          <div id="guide-roles-summary" class="role-edit-grid"></div>
+          <div class="checklist-box">
+            <div class="rail-section-title">공통 프로젝트 헌장</div>
+            <pre id="guide-charter-text" style="white-space: pre-wrap; font-size: 12px; color: var(--ink-secondary); font-family: var(--font-sans)"></pre>
+          </div>
         </div>
       </section>
     </aside>
@@ -290,8 +296,7 @@
       </header>
       <div class="modal-body">
         <p style="font-size: 13px; color: var(--ink-secondary)">
-          본인 Windows PC에서 <strong>PowerShell</strong>을 열고 아래 3개 공식 CLI를 설치한 뒤 각자 1회만 웹 브라우저 로그인을 마치면, 추가 API 과금 없이 기존 구독권으로 이 단톡방과 자동 연동됩니다.
-          (저장소에 포함된 <code>setup-windows.ps1</code>을 실행하면 한 번에 점검·설치해 줍니다!)
+          본인 Windows PC에서 <strong>PowerShell</strong>을 열고 아래 3개 공식 CLI를 설치한 뒤 각자 1회만 웹 브라우저 로그인을 마치면, 추가 API 과금 없이 모든 프로젝트 단톡방에서 구독 AI가 작동합니다.
         </p>
 
         <div class="cli-setup-card">
@@ -307,9 +312,6 @@
             <code>codex login</code>
             <button class="copy-mini-btn" type="button" data-copy="codex login">복사</button>
           </div>
-          <span style="font-size: 11.5px; color: var(--ink-secondary)">
-            브라우저가 열리면 <strong>Sign in with ChatGPT</strong>를 선택하세요 (API Key 입력 불필요).
-          </span>
         </div>
 
         <div class="cli-setup-card">
@@ -325,9 +327,6 @@
             <code>agy</code>
             <button class="copy-mini-btn" type="button" data-copy="agy">복사</button>
           </div>
-          <span style="font-size: 11.5px; color: var(--ink-secondary)">
-             첫 실행 시 <strong>Continue with Google</strong>로 구독 중인 구글 계정에 로그인한 뒤 종료(<code>/exit</code>)하세요. (기존 <code>gemini</code> CLI도 자동 호환)
-          </span>
         </div>
 
         <div class="cli-setup-card">
@@ -343,9 +342,6 @@
             <code>muse</code>
             <button class="copy-mini-btn" type="button" data-copy="muse">복사</button>
           </div>
-          <span style="font-size: 11.5px; color: var(--ink-secondary)">
-            첫 실행 시 브라우저 로그인을 선택해 Meta Muse 계정으로 인증한 뒤 종료하세요.
-          </span>
         </div>
       </div>
       <footer class="modal-footer">
@@ -354,79 +350,130 @@
     </div>
   </div>
 
-  <!-- MODAL 2: Workspace & Role Settings -->
+  <!-- MODAL 2: Per-Room Workspace Folder, Team Preset & AI Role Editor -->
   <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
+    <div class="modal-card" style="max-width: 720px">
       <header class="modal-header">
-        <h3>스튜디오 작업 폴더 &amp; AI 역할 설정</h3>
+        <h3>이 단톡방의 작업 폴더 &amp; AI 역할 프리셋 설정</h3>
         <button class="ghost-btn" type="button" data-close-modal="modal-settings">닫기</button>
       </header>
       <div class="modal-body">
-        <div>
-          <label class="field-label" for="setting-exec-mode">실행 엔진 모드</label>
-          <select id="setting-exec-mode" class="select-input">
-            <option value="auto">자동 (내 PC에 설치된 구독 CLI 우선 사용, 미설치 AI만 시뮬레이션)</option>
-            <option value="live_only">실제 구독 CLI만 강제 사용 (미설치/미로그인 시 안내 표시)</option>
-            <option value="demo_only">시뮬레이션 미리보기 모드</option>
-          </select>
+        <div style="display: grid; grid-template-columns: 1.4fr 1fr; gap: 10px">
+          <div>
+            <label class="field-label" for="setting-room-profile">팀 역할 프리셋 원클릭 전환</label>
+            <select id="setting-room-profile" class="select-input"></select>
+          </div>
+          <div>
+            <label class="field-label" for="setting-exec-mode">CLI 실행 엔진 모드 (전역)</label>
+            <select id="setting-exec-mode" class="select-input">
+              <option value="auto">자동 (설치된 구독 CLI 우선)</option>
+              <option value="live_only">실제 구독 CLI 강제</option>
+              <option value="demo_only">시뮬레이션 미리보기</option>
+            </select>
+          </div>
+        </div>
+
+        <label class="check-item" style="font-size: 12px">
+          <input id="setting-reset-tasks" type="checkbox" />
+          <span>저장 시 우측 [업무 분담 보드]도 선택한 팀 프리셋의 추천 업무 3종으로 교체하기</span>
+        </label>
+
+        <div style="display: grid; grid-template-columns: 1fr 1.3fr; gap: 10px">
+          <div>
+            <label class="field-label" for="setting-room-name">단톡방 이름</label>
+            <input id="setting-room-name" class="text-input" type="text" />
+          </div>
+          <div>
+            <label class="field-label" for="setting-room-topic">프로젝트 한 줄 목표</label>
+            <input id="setting-room-topic" class="text-input" type="text" />
+          </div>
         </div>
 
         <div>
           <label class="field-label" for="setting-workspace-dir">
-            내 PC 영상 프로젝트 작업 폴더 경로 (Blender / MuJoCo / 대본 저장 위치)
+            이 단톡방 전용 로컬 작업 폴더 경로 (기존 코딩/블렌더/로봇 프로젝트 폴더 지정 가능)
           </label>
           <input
             id="setting-workspace-dir"
             class="text-input"
             type="text"
-            placeholder="예: C:\Users\내이름\Desktop\Mechanomancer_Shorts"
+            placeholder="예: C:\Projects\my-webapp 또는 C:\Projects\ROBOT-AMR"
           />
+        </div>
+
+        <div>
+          <span class="field-label">이 방에서 각 구독 AI가 맡을 역할 (자유 수정 가능)</span>
+          <div id="setting-agent-roles-box" class="role-edit-grid"></div>
         </div>
 
         <div>
           <label class="field-label" for="setting-system-brief">
-            단톡방 공통 프로젝트 헌장 (모든 AI가 항상 공유하는 규칙)
+            이 방의 공통 프로젝트 헌장 (비워두면 일반 자유 프로젝트로 작동)
           </label>
-          <textarea id="setting-system-brief" class="area-input" rows="8"></textarea>
+          <textarea id="setting-system-brief" class="area-input" rows="5"></textarea>
         </div>
       </div>
-      <footer class="modal-footer">
-        <button class="ghost-btn" type="button" data-close-modal="modal-settings">취소</button>
-        <button id="btn-save-settings" class="small-dark-btn" type="button">설정 저장</button>
+      <footer class="modal-footer" style="justify-content: space-between">
+        <button id="btn-delete-room" class="ghost-btn" type="button" style="color: var(--danger)">
+          이 단톡방 삭제
+        </button>
+        <div style="display: flex; gap: 8px">
+          <button class="ghost-btn" type="button" data-close-modal="modal-settings">취소</button>
+          <button id="btn-save-settings" class="small-dark-btn" type="button">이 방에 적용</button>
+        </div>
       </footer>
     </div>
   </div>
 
-  <!-- MODAL 3: New Room Dialog -->
+  <!-- MODAL 3: New Multi-Project Room Dialog -->
   <div id="modal-new-room" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card" style="max-width: 440px">
+    <div class="modal-card" style="max-width: 520px">
       <header class="modal-header">
-        <h3>새 쇼츠 에피소드 단톡방 만들기</h3>
+        <h3>새 프로젝트 단톡방 개설</h3>
         <button class="ghost-btn" type="button" data-close-modal="modal-new-room">닫기</button>
       </header>
       <form id="new-room-form" class="modal-body">
         <div>
-          <label class="field-label" for="new-room-name-input">단톡방 이름</label>
+          <label class="field-label" for="new-room-profile-select">1. 어떤 성격의 프로젝트인가요? (AI 3인 역할 자동 세팅)</label>
+          <select id="new-room-profile-select" class="select-input"></select>
+        </div>
+        <div>
+          <label class="field-label" for="new-room-name-input">2. 프로젝트 단톡방 이름</label>
           <input
             id="new-room-name-input"
             class="text-input"
             type="text"
-            placeholder="예: #ep02-안전벨트-관성잠금"
+            placeholder="예: #f1-3d-레이싱게임, #AMR-로봇설계, #신규웹앱"
             required
           />
         </div>
         <div>
-          <label class="field-label" for="new-room-topic-input">에피소드 한 줄 목표</label>
+          <label class="field-label" for="new-room-topic-input">3. 프로젝트 한 줄 설명</label>
           <input
             id="new-room-topic-input"
             class="text-input"
             type="text"
-            placeholder="예: RM Mode A (33초) 무전원 관성 볼-폴 메커니즘"
+            placeholder="예: Three.js 물리 레이싱 게임 아키텍처 및 분담 구현"
           />
         </div>
+        <div>
+          <label class="field-label" for="new-room-ws-input">
+            4. 내 PC 프로젝트 폴더 경로 (선택 — 비워두면 workspace 하위 전용 폴더 자동 생성)
+          </label>
+          <input
+            id="new-room-ws-input"
+            class="text-input"
+            type="text"
+            placeholder="예: C:\Users\내이름\Projects\my-app (비워두면 자동 생성)"
+          />
+        </div>
+        <label class="check-item">
+          <input id="new-room-seed-tasks" type="checkbox" checked />
+          <span>이 프로젝트 성격에 맞는 기본 추천 업무 3종을 업무 보드에 자동 추가</span>
+        </label>
         <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px">
           <button class="ghost-btn" type="button" data-close-modal="modal-new-room">취소</button>
-          <button class="small-dark-btn" type="submit">단톡방 개설</button>
+          <button class="small-dark-btn" type="submit">프로젝트 단톡방 만들기</button>
         </div>
       </form>
     </div>

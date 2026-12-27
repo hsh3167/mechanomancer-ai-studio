@@ -7,9 +7,9 @@ const { URL } = require('url');
 
 const {
   MECHANOMANCER_SYSTEM_BRIEF,
-  DEFAULT_AGENTS,
-  QUICK_PROMPTS,
-  TASK_TEMPLATES
+  BASE_AGENTS,
+  PROJECT_PROFILES,
+  buildRoomAgents
 } = require('./src/presets');
 const { detectAllClis, invokeAgentCli } = require('./src/cliAdapters');
 const { simulateChatReply, simulateTaskArtifact } = require('./src/simulator');
@@ -28,37 +28,59 @@ function makeId(prefix = 'id') {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function slugifyFolder(name) {
+  const cleaned = String(name || 'project')
+    .replace(/^#+/, '')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '-')
+    .replace(/\s+/g, '-');
+  return cleaned || `project-${Date.now().toString(36)}`;
+}
+
+function cloneRoles(profileId) {
+  const prof = PROJECT_PROFILES[profileId] || PROJECT_PROFILES.general;
+  return JSON.parse(JSON.stringify(prof.roles));
+}
+
 function createInitialState() {
-  const roomId = 'room_ep01_mechanomancer';
+  const mmRoomId = 'room_ep01_mechanomancer';
+  const mmWorkspace = path.join(DEFAULT_WORKSPACE_DIR, 'ep01-mechanomancer-shorts');
+  fs.mkdirSync(mmWorkspace, { recursive: true });
+
+  const mmProfile = PROJECT_PROFILES.mechanomancer;
+
   return {
     settings: {
-      executionMode: 'auto', // 'auto' (Live CLI if installed, else Preview Demo), 'live_only', 'demo_only'
-      workspaceDir: DEFAULT_WORKSPACE_DIR,
-      customCliPaths: { gpt: '', gemini: '', muse: '' },
-      systemBrief: MECHANOMANCER_SYSTEM_BRIEF
+      executionMode: 'auto', // 'auto' | 'live_only' | 'demo_only'
+      defaultWorkspaceRoot: DEFAULT_WORKSPACE_DIR,
+      customCliPaths: { gpt: '', gemini: '', muse: '' }
     },
-    agents: DEFAULT_AGENTS,
+    agents: BASE_AGENTS.map((a) => ({ ...a })),
     rooms: [
       {
-        id: roomId,
+        id: mmRoomId,
         name: '#ep01-신작-쇼츠-기획회의',
-        topic: 'Mechanomancer Shorts (RM / HM) 기획·물리·3D 단톡방',
+        topic: mmProfile.defaultTopic,
+        profileId: 'mechanomancer',
+        workspaceDir: mmWorkspace,
+        systemBrief: mmProfile.systemBrief,
+        agentOverrides: cloneRoles('mechanomancer'),
         createdAt: new Date().toISOString(),
         messages: [
           {
             id: makeId('msg'),
             role: 'system',
-            senderName: 'Mechanomancer Studio',
+            senderName: 'AI Collaboration Studio',
             timestamp: new Date().toISOString(),
             content:
-              '단톡방이 개설되었습니다. 구독 중인 **ChatGPT(Codex)**, **Gemini(Antigravity/Gemini CLI)**, **Meta Muse(Muse Code)**가 한 방에 모였습니다. 상단 **[아이디어 3파전 토론]**을 누르거나 `@gemini`, `@gpt`, `@muse`를 멘션해 대화를 시작해 보세요!'
+              '단톡방이 개설되었습니다. 좌측 **[+ 새 프로젝트 방]**을 누르면 **유튜브 쇼츠 · 코딩/웹/3D 게임 · 로봇/AMR 설계 · 범용 기획/문서** 등 원하는 프로젝트별 작업 폴더와 AI 역할을 각각 따로 세팅해 동시에 운영할 수 있습니다!'
           }
         ]
       }
     ],
-    tasks: TASK_TEMPLATES.map((tpl, idx) => ({
+    tasks: mmProfile.taskTemplates.map((tpl, idx) => ({
       id: `task_seed_${idx + 1}`,
-      roomId,
+      roomId: mmRoomId,
       title: tpl.title,
       assignee: tpl.assignee,
       targetFile: tpl.targetFile,
@@ -71,15 +93,38 @@ function createInitialState() {
   };
 }
 
+function migrateLoadedState(parsed) {
+  if (!parsed.settings) parsed.settings = {};
+  if (!parsed.settings.defaultWorkspaceRoot) {
+    parsed.settings.defaultWorkspaceRoot = parsed.settings.workspaceDir || DEFAULT_WORKSPACE_DIR;
+  }
+  if (!parsed.settings.customCliPaths) {
+    parsed.settings.customCliPaths = { gpt: '', gemini: '', muse: '' };
+  }
+
+  for (const room of parsed.rooms) {
+    if (!room.profileId) room.profileId = 'mechanomancer';
+    const prof = PROJECT_PROFILES[room.profileId] || PROJECT_PROFILES.general;
+    if (!room.workspaceDir) {
+      room.workspaceDir =
+        parsed.settings.workspaceDir || path.join(DEFAULT_WORKSPACE_DIR, slugifyFolder(room.name));
+    }
+    if (typeof room.systemBrief !== 'string') {
+      room.systemBrief = parsed.settings.systemBrief || prof.systemBrief || MECHANOMANCER_SYSTEM_BRIEF;
+    }
+    if (!room.agentOverrides) {
+      room.agentOverrides = cloneRoles(room.profileId);
+    }
+  }
+  return parsed;
+}
+
 function loadState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
       if (parsed && Array.isArray(parsed.rooms) && Array.isArray(parsed.agents)) {
-        if (!parsed.settings.workspaceDir) {
-          parsed.settings.workspaceDir = DEFAULT_WORKSPACE_DIR;
-        }
-        return parsed;
+        return migrateLoadedState(parsed);
       }
     }
   } catch (_) {}
@@ -88,25 +133,44 @@ function loadState() {
   return initial;
 }
 
-function saveState(state) {
+function saveState(nextState) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+  fs.writeFileSync(STATE_FILE, JSON.stringify(nextState, null, 2), 'utf8');
 }
 
 let state = loadState();
 
-function getWorkspaceDir() {
-  const dir = state.settings.workspaceDir || DEFAULT_WORKSPACE_DIR;
+function getRoomById(roomId) {
+  return state.rooms.find((r) => r.id === roomId) || state.rooms[0] || null;
+}
+
+function getRoomWorkspaceDir(room) {
+  const dir =
+    (room && room.workspaceDir) ||
+    state.settings.defaultWorkspaceRoot ||
+    DEFAULT_WORKSPACE_DIR;
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
-function safeResolveWorkspaceFile(relPath) {
-  const ws = path.resolve(getWorkspaceDir());
+function getEffectiveAgentsForRoom(room) {
+  const profileId = (room && room.profileId) || 'mechanomancer';
+  const built = buildRoomAgents(profileId, room && room.agentOverrides);
+  return built.map((agent) => {
+    const globalState = state.agents.find((a) => a.id === agent.id);
+    return {
+      ...agent,
+      enabled: globalState ? Boolean(globalState.enabled) : true
+    };
+  });
+}
+
+function safeResolveRoomFile(room, relPath) {
+  const ws = path.resolve(getRoomWorkspaceDir(room));
   const cleaned = (relPath || 'output.md').replace(/^[/\\]+/, '');
   const resolved = path.resolve(ws, cleaned);
   if (resolved !== ws && !resolved.startsWith(ws + path.sep)) {
-    throw new Error('작업 폴더(workspace) 바깥 경로에는 접근할 수 없습니다.');
+    throw new Error('프로젝트 작업 폴더 바깥 경로에는 접근할 수 없습니다.');
   }
   return { ws, resolved, relative: path.relative(ws, resolved).replace(/\\/g, '/') };
 }
@@ -154,8 +218,8 @@ function parseTargetAgents(text, activeAgents) {
   return mentioned.length > 0 ? mentioned : activeAgents;
 }
 
-function buildConversationPrompt({ room, agent, userMessage, round, totalRounds }) {
-  const activeRoster = state.agents
+function buildConversationPrompt({ room, roomAgents, agent, userMessage, round, totalRounds }) {
+  const activeRoster = roomAgents
     .filter((a) => a.enabled)
     .map((a) => `- ${a.name} (${a.handle}): ${a.badge}`)
     .join('\n');
@@ -163,22 +227,28 @@ function buildConversationPrompt({ room, agent, userMessage, round, totalRounds 
   const historyLines = room.messages
     .slice(-14)
     .map((m) => {
-      const tag = m.role === 'user' ? '[PD(사용자)]' : m.role === 'agent' ? `[${m.senderName}]` : '[시스템]';
+      const tag = m.role === 'user' ? '[사용자(리더)]' : m.role === 'agent' ? `[${m.senderName}]` : '[시스템]';
       return `${tag}: ${m.content}`;
     })
     .join('\n\n');
 
   let roundDirective =
-    '단톡방 동료로서 사용자의 요청과 앞선 대화 흐름을 읽고 당신의 전문 영역에서 핵심만 명확하게 한국어로 답변하세요 (영어 내레이션이나 코드 예시는 원문 유지).';
+    '단톡방 팀원으로서 사용자의 요청과 앞선 대화 흐름을 읽고 당신의 전문 영역에서 핵심만 명확하게 한국어로 답변하세요 (코드나 영어 대본/용어는 원문 유지).';
 
   if (totalRounds > 1 && round === 1) {
     roundDirective =
-      '현재 [1라운드: 각자 제안 및 초기 분석]입니다. 당신의 전문 역할 관점에서 구체적인 아이디어/설계안을 제시하고, 다른 AI 멤버들에게 확인받고 싶은 쟁점을 1가지 던지세요.';
+      '현재 [1라운드: 각자 제안 및 초기 설계]입니다. 당신의 전문 역할 관점에서 구체적인 아이디어/아키텍처/설계안을 제시하고, 다른 AI 멤버들에게 확인받고 싶은 쟁점을 1가지 던지세요.';
   } else if (totalRounds > 1 && round > 1) {
-    roundDirective = `현재 [${round}라운드: 교차 토론 및 최종 합의]입니다. 바로 앞선 다른 AI 멤버들의 발언을 실제로 언급(@멘션)하며 장점과 위험 요소(예: 2D 슬라이드 함정, 세이프존 침범, 단어 수 초과 등)를 비평·보완하고, 팀 전체가 바로 작업에 착수할 수 있는 단일 합의안과 역할 분담으로 정리하세요.`;
+    roundDirective = `현재 [${round}라운드: 교차 토론 및 최종 합의]입니다. 바로 앞선 다른 AI 멤버들의 발언을 실제로 언급(@멘션)하며 장점과 허점/리스크를 비평·보완하고, 팀 전체가 바로 작업에 착수할 수 있는 단일 합의안과 파일별 역할 분담으로 정리하세요.`;
   }
 
-  return `${state.settings.systemBrief}
+  const charterBlock = (room.systemBrief || '').trim()
+    ? `${room.systemBrief.trim()}\n\n`
+    : '';
+
+  return `${charterBlock}[현재 프로젝트 단톡방 정보]
+- 단톡방: ${room.name} (${room.topic || ''})
+- 연결된 로컬 작업 폴더: ${getRoomWorkspaceDir(room)}
 
 [현재 단톡방 참여 AI 팀원]
 ${activeRoster}
@@ -192,9 +262,9 @@ ${activeRoster}
 ${historyLines}
 
 [이번 차례 발언 지침]
-- 사용자(PD)의 최근 안건: "${userMessage}"
+- 사용자의 최근 안건: "${userMessage}"
 - ${roundDirective}
-- 불필요한 인사말은 줄이고 실제 제작 회의처럼 밀도 있게 발언하세요.`;
+- 불필요한 인사말은 줄이고 실제 프로젝트 회의처럼 밀도 있게 발언하세요.`;
 }
 
 function extractCodeFenceOrBody(rawText, targetFile) {
@@ -202,7 +272,6 @@ function extractCodeFenceOrBody(rawText, targetFile) {
   if (!text) return '';
   const ext = path.extname(targetFile || '').toLowerCase();
 
-  // For markdown target files, if the whole response is markdown without outer wrapper, keep it clean
   const fenceRegex = /```(?:[a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g;
   const blocks = [];
   let match;
@@ -211,7 +280,6 @@ function extractCodeFenceOrBody(rawText, targetFile) {
   }
 
   if (ext !== '.md' && blocks.length > 0) {
-    // Return largest code block for .py, .xml, .json, etc.
     return blocks.sort((a, b) => b.length - a.length)[0];
   }
   return text;
@@ -240,7 +308,7 @@ function readJsonBody(req) {
       if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));
-      } catch (err) {
+      } catch (_) {
         reject(new Error('유효하지 않은 JSON 요청입니다.'));
       }
     });
@@ -278,7 +346,7 @@ function shouldUseLiveCli(agentId, cliDetection) {
   const mode = state.settings.executionMode || 'auto';
   if (mode === 'demo_only') return false;
   const info = cliDetection.clis[agentId];
-  if (mode === 'live_only') return true; // Will throw helpful install/login error if missing
+  if (mode === 'live_only') return true;
   return Boolean(info && info.installed && info.binaryPath);
 }
 
@@ -287,61 +355,171 @@ const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
 
-    // 1. CLI Status & Diagnostics
+    // 1. CLI Status
     if (req.method === 'GET' && pathname === '/api/status') {
       const detection = detectAllClis(state.settings.customCliPaths);
+      const activeRoom = getRoomById(parsedUrl.searchParams.get('roomId'));
       return sendJson(res, 200, {
         ...detection,
         executionMode: state.settings.executionMode,
-        workspaceDir: getWorkspaceDir()
+        workspaceDir: getRoomWorkspaceDir(activeRoom)
       });
     }
 
     // 2. Full Studio Bootstrap
     if (req.method === 'GET' && pathname === '/api/bootstrap') {
       const detection = detectAllClis(state.settings.customCliPaths);
-      const files = listWorkspaceFiles(getWorkspaceDir());
+      const firstRoom = state.rooms[0];
+      const files = firstRoom ? listWorkspaceFiles(getRoomWorkspaceDir(firstRoom)) : [];
       return sendJson(res, 200, {
-        settings: {
-          ...state.settings,
-          workspaceDir: getWorkspaceDir()
-        },
+        settings: state.settings,
         cliStatus: detection,
+        projectProfiles: PROJECT_PROFILES,
         agents: state.agents,
         rooms: state.rooms,
         tasks: state.tasks,
-        files,
-        quickPrompts: QUICK_PROMPTS,
-        taskTemplates: TASK_TEMPLATES
+        files
       });
     }
 
-    // 3. Create Room
+    // 3. Create Multi-Project Room
     if (req.method === 'POST' && pathname === '/api/rooms') {
       const body = await readJsonBody(req);
-      const rawName = (body.name || '새-쇼츠-기획방').trim();
+      const profileId = PROJECT_PROFILES[body.profileId] ? body.profileId : 'general';
+      const profile = PROJECT_PROFILES[profileId];
+
+      const rawName = (body.name || '새-프로젝트').trim();
       const name = rawName.startsWith('#') ? rawName : `#${rawName}`;
+
+      const customWs = typeof body.workspaceDir === 'string' ? body.workspaceDir.trim() : '';
+      const resolvedWs = customWs
+        ? path.resolve(customWs)
+        : path.join(state.settings.defaultWorkspaceRoot || DEFAULT_WORKSPACE_DIR, slugifyFolder(name));
+      fs.mkdirSync(resolvedWs, { recursive: true });
+
       const room = {
         id: makeId('room'),
         name,
-        topic: (body.topic || 'Mechanomancer Shorts 에피소드 기획·제작').trim(),
+        topic: (body.topic || profile.defaultTopic).trim(),
+        profileId,
+        workspaceDir: resolvedWs,
+        systemBrief: typeof body.systemBrief === 'string' ? body.systemBrief : profile.systemBrief,
+        agentOverrides: cloneRoles(profileId),
         createdAt: new Date().toISOString(),
         messages: [
           {
             id: makeId('msg'),
             role: 'system',
-            senderName: 'Mechanomancer Studio',
+            senderName: 'AI Collaboration Studio',
             timestamp: new Date().toISOString(),
-            content: `${name} 단톡방이 열렸습니다. 주제를 던지거나 상단 원클릭 토론 프리셋을 눌러 회의를 시작하세요.`
+            content: `**${name}** (${profile.label}) 단톡방이 열렸습니다.\n작업 폴더: \`${resolvedWs}\`\n상단 프리셋 버튼을 누르거나 자유롭게 프로젝트 안건을 던져 보세요!`
           }
         ]
       };
       state.rooms.unshift(room);
+
+      const createdTasks = [];
+      if (body.seedTasks !== false && Array.isArray(profile.taskTemplates)) {
+        profile.taskTemplates.forEach((tpl) => {
+          const t = {
+            id: makeId('task'),
+            roomId: room.id,
+            title: tpl.title,
+            assignee: tpl.assignee,
+            targetFile: tpl.targetFile,
+            instruction: tpl.instruction,
+            status: 'pending',
+            executionSource: null,
+            resultSummary: '',
+            updatedAt: new Date().toISOString()
+          };
+          state.tasks.push(t);
+          createdTasks.push(t);
+        });
+      }
+
       saveState(state);
-      return sendJson(res, 201, { room });
+      return sendJson(res, 201, {
+        room,
+        tasks: state.tasks,
+        files: listWorkspaceFiles(resolvedWs)
+      });
     }
 
-    // 4. Clear Room Messages
+    // 4. Update Room Configuration (Preset, Workspace Folder, Charter, Per-Room AI Roles)
+    if (req.method === 'POST' && pathname.match(/^\/api\/rooms\/[^/]+\/config$/)) {
+      const roomId = pathname.split('/')[3];
+      const room = state.rooms.find((r) => r.id === roomId);
+      if (!room) return sendJson(res, 404, { error: '단톡방을 찾을 수 없습니다.' });
+
+      const body = await readJsonBody(req);
+      if (typeof body.name === 'string' && body.name.trim()) {
+        const raw = body.name.trim();
+        room.name = raw.startsWith('#') ? raw : `#${raw}`;
+      }
+      if (typeof body.topic === 'string') {
+        room.topic = body.topic.trim();
+      }
+      if (typeof body.profileId === 'string' && PROJECT_PROFILES[body.profileId]) {
+        room.profileId = body.profileId;
+      }
+      if (typeof body.workspaceDir === 'string' && body.workspaceDir.trim()) {
+        const targetWs = path.resolve(body.workspaceDir.trim());
+        fs.mkdirSync(targetWs, { recursive: true });
+        room.workspaceDir = targetWs;
+      }
+      if (typeof body.systemBrief === 'string') {
+        room.systemBrief = body.systemBrief;
+      }
+      if (body.agentOverrides && typeof body.agentOverrides === 'object') {
+        room.agentOverrides = body.agentOverrides;
+      }
+
+      if (body.resetTasksToProfile && PROJECT_PROFILES[room.profileId]) {
+        state.tasks = state.tasks.filter((t) => t.roomId !== room.id);
+        PROJECT_PROFILES[room.profileId].taskTemplates.forEach((tpl) => {
+          state.tasks.push({
+            id: makeId('task'),
+            roomId: room.id,
+            title: tpl.title,
+            assignee: tpl.assignee,
+            targetFile: tpl.targetFile,
+            instruction: tpl.instruction,
+            status: 'pending',
+            executionSource: null,
+            resultSummary: '',
+            updatedAt: new Date().toISOString()
+          });
+        });
+      }
+
+      saveState(state);
+      return sendJson(res, 200, {
+        room,
+        tasks: state.tasks,
+        files: listWorkspaceFiles(getRoomWorkspaceDir(room))
+      });
+    }
+
+    // 5. Delete Room
+    if (req.method === 'DELETE' && pathname.match(/^\/api\/rooms\/[^/]+$/)) {
+      const roomId = pathname.split('/')[3];
+      if (state.rooms.length <= 1) {
+        return sendJson(res, 400, { error: '최소 1개의 프로젝트 단톡방은 유지되어야 합니다.' });
+      }
+      state.rooms = state.rooms.filter((r) => r.id !== roomId);
+      state.tasks = state.tasks.filter((t) => t.roomId !== roomId);
+      saveState(state);
+      const nextRoom = state.rooms[0];
+      return sendJson(res, 200, {
+        rooms: state.rooms,
+        tasks: state.tasks,
+        activeRoomId: nextRoom.id,
+        files: listWorkspaceFiles(getRoomWorkspaceDir(nextRoom))
+      });
+    }
+
+    // 6. Clear Room Messages
     if (req.method === 'POST' && pathname.match(/^\/api\/rooms\/[^/]+\/clear$/)) {
       const roomId = pathname.split('/')[3];
       const room = state.rooms.find((r) => r.id === roomId);
@@ -350,31 +528,31 @@ const server = http.createServer(async (req, res) => {
         {
           id: makeId('msg'),
           role: 'system',
-          senderName: 'Mechanomancer Studio',
+          senderName: 'AI Collaboration Studio',
           timestamp: new Date().toISOString(),
-          content: '대화 내역을 초기화했습니다. 새로운 에피소드 회의를 시작하세요.'
+          content: '대화 내역을 초기화했습니다. 새로운 안건으로 회의를 시작하세요.'
         }
       ];
       saveState(state);
       return sendJson(res, 200, { room });
     }
 
-    // 5. Stream Group Chat / Multi-Round Debate via SSE
+    // 7. Stream Group Chat / Multi-Round Debate via SSE
     if (req.method === 'POST' && pathname === '/api/chat/stream') {
       const body = await readJsonBody(req);
-      const room = state.rooms.find((r) => r.id === body.roomId) || state.rooms[0];
+      const room = getRoomById(body.roomId);
       if (!room) return sendJson(res, 404, { error: '단톡방이 없습니다.' });
 
       const content = (body.message || '').trim();
       if (!content) return sendJson(res, 400, { error: '메시지를 입력하세요.' });
 
-      const mode = body.mode || 'roundtable'; // 'roundtable' | 'debate'
+      const mode = body.mode || 'roundtable';
       const totalRounds = mode === 'debate' ? Math.min(Math.max(Number(body.rounds) || 2, 1), 3) : 1;
 
       const userMsg = {
         id: makeId('msg'),
         role: 'user',
-        senderName: 'PD (나)',
+        senderName: '나 (프로젝트 리더)',
         timestamp: new Date().toISOString(),
         content
       };
@@ -393,10 +571,11 @@ const server = http.createServer(async (req, res) => {
 
       sendEvent('user_message', { message: userMsg });
 
-      const activeAgents = state.agents.filter((a) => a.enabled);
+      const roomAgents = getEffectiveAgentsForRoom(room);
+      const activeAgents = roomAgents.filter((a) => a.enabled);
       const participants = parseTargetAgents(content, activeAgents);
       const cliDetection = detectAllClis(state.settings.customCliPaths);
-      const workspaceDir = getWorkspaceDir();
+      const workspaceDir = getRoomWorkspaceDir(room);
 
       let aborted = false;
       req.on('close', () => {
@@ -433,6 +612,7 @@ const server = http.createServer(async (req, res) => {
             if (useLive) {
               const prompt = buildConversationPrompt({
                 room,
+                roomAgents,
                 agent,
                 userMessage: content,
                 round,
@@ -451,13 +631,13 @@ const server = http.createServer(async (req, res) => {
                 }
               });
             } else {
-              // Smooth typing simulation in preview mode so roundtable rhythm feels alive
-              await new Promise((r) => setTimeout(r, 420));
+              await new Promise((r) => setTimeout(r, 380));
               const recentTranscript = room.messages
                 .slice(-4)
                 .map((m) => m.content)
                 .join('\n');
               replyText = simulateChatReply({
+                profileId: room.profileId,
                 agent,
                 userMessage: content,
                 round,
@@ -467,9 +647,9 @@ const server = http.createServer(async (req, res) => {
             }
           } catch (err) {
             sourceTag = 'error';
-            replyText = `⚠️ **${agent.name} CLI 호출 오류**: ${err.message}\n\n좌측 하단 **[Windows CLI 연결 가이드]**에서 설치 및 로그인(\`${
+            replyText = `⚠️ **${agent.name} CLI 호출 오류**: ${err.message}\n\n좌측 하단 **[Windows 구독 CLI 연결 가이드]**에서 설치 및 로그인(\`${
               cliDetection.clis[agent.id]?.loginCmdWin || agent.id
-            }\`) 상태를 확인하거나, 상단 실행 모드를 **자동(미설치 시 미리보기)**로 전환해 보세요.`;
+            }\`) 상태를 확인해 주세요.`;
           }
 
           const savedMsg = {
@@ -501,18 +681,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 6. Create Delegated Task
+    // 8. Create Delegated Task
     if (req.method === 'POST' && pathname === '/api/tasks') {
       const body = await readJsonBody(req);
       if (!body.title || !body.assignee) {
         return sendJson(res, 400, { error: '업무 제목과 담당 AI를 선택하세요.' });
       }
+      const room = getRoomById(body.roomId);
       const task = {
         id: makeId('task'),
-        roomId: body.roomId || (state.rooms[0] && state.rooms[0].id),
+        roomId: room ? room.id : null,
         title: body.title.trim(),
         assignee: body.assignee,
-        targetFile: (body.targetFile || `ep01-short/${Date.now()}_output.md`).trim(),
+        targetFile: (body.targetFile || `output_${Date.now()}.md`).trim(),
         instruction: (body.instruction || body.title).trim(),
         status: 'pending',
         executionSource: null,
@@ -524,7 +705,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { task });
     }
 
-    // 7. Delete Task
+    // 9. Delete Task
     if (req.method === 'DELETE' && pathname.match(/^\/api\/tasks\/[^/]+$/)) {
       const taskId = pathname.split('/')[3];
       state.tasks = state.tasks.filter((t) => t.id !== taskId);
@@ -532,15 +713,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 8. Run Delegated Task (Writes actual files into workspace/)
+    // 10. Run Delegated Task inside the Room's Dedicated Workspace Folder
     if (req.method === 'POST' && pathname.match(/^\/api\/tasks\/[^/]+\/run$/)) {
       const taskId = pathname.split('/')[3];
       const task = state.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: '업무를 찾을 수 없습니다.' });
 
-      const agent = state.agents.find((a) => a.id === task.assignee) || state.agents[0];
-      const room = state.rooms.find((r) => r.id === task.roomId) || state.rooms[0];
-      const { ws, resolved, relative } = safeResolveWorkspaceFile(task.targetFile);
+      const room = getRoomById(task.roomId);
+      const roomAgents = getEffectiveAgentsForRoom(room);
+      const agent = roomAgents.find((a) => a.id === task.assignee) || roomAgents[0];
+
+      const { ws, resolved, relative } = safeResolveRoomFile(room, task.targetFile);
       task.targetFile = relative;
       task.status = 'running';
       task.updatedAt = new Date().toISOString();
@@ -561,20 +744,20 @@ const server = http.createServer(async (req, res) => {
                 .join('\n\n')
             : '';
 
-          const taskPrompt = `${state.settings.systemBrief}
-
-[당신의 역할]
+          const charterBlock = (room && room.systemBrief ? room.systemBrief.trim() : '') + '\n\n';
+          const taskPrompt = `${charterBlock}[당신의 역할]
 ${agent.name} (${agent.badge}) — ${agent.rolePrompt}
 
 [단톡방 최근 합의 맥락]
 ${roomContext}
 
 [위임받은 실제 파일 제작 업무]
+- 프로젝트 폴더: ${ws}
 - 업무명: ${task.title}
 - 저장할 상대 파일 경로: ${relative}
 - 세부 지시사항: ${task.instruction}
 
-워크스페이스 내 "${relative}" 파일을 직접 생성·저장하고, 응답에도 파일의 완성된 전체 내용을 코드블록으로 함께 출력한 뒤 마지막에 2문장으로 작업 요약을 적어 주세요.`;
+작업 폴더 내 "${relative}" 파일을 직접 생성·저장하고, 응답에도 파일의 완성된 전체 내용을 코드블록으로 함께 출력한 뒤 마지막에 2문장으로 작업 요약을 적어 주세요.`;
 
           const beforeMtime = fs.existsSync(resolved) ? fs.statSync(resolved).mtimeMs : 0;
           const cliOutput = await invokeAgentCli({
@@ -588,7 +771,6 @@ ${roomContext}
           const afterExists = fs.existsSync(resolved);
           const afterMtime = afterExists ? fs.statSync(resolved).mtimeMs : 0;
 
-          // Fallback write if CLI sandbox soft-denied direct disk write and printed content instead
           if (!afterExists || afterMtime === beforeMtime) {
             const extracted = extractCodeFenceOrBody(cliOutput, relative);
             if (extracted) {
@@ -600,8 +782,12 @@ ${roomContext}
           summaryText = `${agent.name} (구독 CLI)가 \`${relative}\` 파일을 생성했습니다.`;
           task.resultSummary = cliOutput.slice(0, 500);
         } else {
-          await new Promise((r) => setTimeout(r, 550));
-          const simulated = simulateTaskArtifact({ task, agent });
+          await new Promise((r) => setTimeout(r, 480));
+          const simulated = simulateTaskArtifact({
+            profileId: room ? room.profileId : 'mechanomancer',
+            task,
+            agent
+          });
           fs.writeFileSync(resolved, simulated.fileContent, 'utf8');
           task.executionSource = 'preview-sim';
           summaryText = simulated.summary;
@@ -641,18 +827,22 @@ ${roomContext}
       }
     }
 
-    // 9. List & Read Workspace Files
+    // 11. List & Read Room-Scoped Workspace Files
     if (req.method === 'GET' && pathname === '/api/files') {
+      const room = getRoomById(parsedUrl.searchParams.get('roomId'));
+      const ws = getRoomWorkspaceDir(room);
       return sendJson(res, 200, {
-        workspaceDir: getWorkspaceDir(),
-        files: listWorkspaceFiles(getWorkspaceDir())
+        roomId: room ? room.id : null,
+        workspaceDir: ws,
+        files: listWorkspaceFiles(ws)
       });
     }
 
     if (req.method === 'GET' && pathname === '/api/files/content') {
+      const room = getRoomById(parsedUrl.searchParams.get('roomId'));
       const rel = parsedUrl.searchParams.get('path');
       if (!rel) return sendJson(res, 400, { error: '파일 경로가 필요합니다.' });
-      const { resolved, relative } = safeResolveWorkspaceFile(rel);
+      const { resolved, relative } = safeResolveRoomFile(room, rel);
       if (!fs.existsSync(resolved)) {
         return sendJson(res, 404, { error: '파일이 존재하지 않습니다.' });
       }
@@ -660,19 +850,11 @@ ${roomContext}
       return sendJson(res, 200, { path: relative, content });
     }
 
-    // 10. Update Settings & Agent Roles
+    // 12. Global Engine Settings (Execution mode, agent enable/disable, custom CLI binary paths)
     if (req.method === 'POST' && pathname === '/api/settings') {
       const body = await readJsonBody(req);
       if (body.executionMode) {
         state.settings.executionMode = body.executionMode;
-      }
-      if (typeof body.workspaceDir === 'string' && body.workspaceDir.trim()) {
-        const targetWs = path.resolve(body.workspaceDir.trim());
-        fs.mkdirSync(targetWs, { recursive: true });
-        state.settings.workspaceDir = targetWs;
-      }
-      if (typeof body.systemBrief === 'string') {
-        state.settings.systemBrief = body.systemBrief;
       }
       if (body.customCliPaths && typeof body.customCliPaths === 'object') {
         state.settings.customCliPaths = {
@@ -681,18 +863,19 @@ ${roomContext}
         };
       }
       if (Array.isArray(body.agents)) {
-        state.agents = body.agents;
+        state.agents = state.agents.map((base) => {
+          const incoming = body.agents.find((a) => a.id === base.id);
+          return incoming ? { ...base, enabled: Boolean(incoming.enabled) } : base;
+        });
       }
       saveState(state);
       return sendJson(res, 200, {
         settings: state.settings,
         agents: state.agents,
-        cliStatus: detectAllClis(state.settings.customCliPaths),
-        files: listWorkspaceFiles(getWorkspaceDir())
+        cliStatus: detectAllClis(state.settings.customCliPaths)
       });
     }
 
-    // Static frontend
     if (req.method === 'GET') {
       return serveStaticFile(pathname, res);
     }
@@ -705,8 +888,8 @@ ${roomContext}
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`\n========================================================`);
-  console.log(`  Mechanomancer AI Studio (구독형 AI 단톡방 & 쇼츠 제작소)`);
+  console.log(`  Multi-Project AI Studio (구독형 AI 단톡방 & 업무 분담)`);
   console.log(`  Local URL : http://localhost:${PORT}`);
-  console.log(`  Workspace : ${getWorkspaceDir()}`);
+  console.log(`  Workspace : ${DEFAULT_WORKSPACE_DIR}`);
   console.log(`========================================================\n`);
 });
