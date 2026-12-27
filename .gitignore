@@ -1,0 +1,7 @@
+node_modules/
+data/studio-state.json
+workspace/*
+!workspace/.gitkeep
+.DS_Store
+Thumbs.db
+*.log

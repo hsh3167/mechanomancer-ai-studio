@@ -1,0 +1,847 @@
+'use strict';
+
+const store = {
+  settings: {},
+  cliStatus: { clis: {} },
+  agents: [],
+  rooms: [],
+  activeRoomId: null,
+  tasks: [],
+  files: [],
+  selectedFilePath: null,
+  selectedFileContent: '',
+  quickPrompts: [],
+  chatMode: 'debate', // 'roundtable' (1 round) | 'debate' (2 rounds)
+  isStreaming: false
+};
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function escapeHtml(raw) {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderMarkdown(text) {
+  if (!text) return '';
+  const codeBlocks = [];
+  let working = String(text).replace(/```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+    const token = `@@CODEBLOCK_${codeBlocks.length}@@`;
+    codeBlocks.push(`<pre><code data-lang="${escapeHtml(lang)}">${escapeHtml(code.trimEnd())}</code></pre>`);
+    return token;
+  });
+
+  working = escapeHtml(working);
+  working = working.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  working = working.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+  const lines = working.split(/\r?\n/);
+  const htmlParts = [];
+  let inList = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^@@CODEBLOCK_\d+@@$/.test(trimmed)) {
+      if (inList) {
+        htmlParts.push('</ul>');
+        inList = false;
+      }
+      htmlParts.push(trimmed);
+      continue;
+    }
+
+    const bulletMatch = line.match(/^\s*[-*•]\s+(.+)$/);
+    const numMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    if (bulletMatch || numMatch) {
+      if (!inList) {
+        htmlParts.push('<ul>');
+        inList = true;
+      }
+      htmlParts.push(`<li>${(bulletMatch || numMatch)[1]}</li>`);
+    } else {
+      if (inList) {
+        htmlParts.push('</ul>');
+        inList = false;
+      }
+      if (trimmed === '') {
+        htmlParts.push('');
+      } else {
+        htmlParts.push(`<p>${line}</p>`);
+      }
+    }
+  }
+  if (inList) htmlParts.push('</ul>');
+
+  let joined = htmlParts.filter(Boolean).join('\n');
+  codeBlocks.forEach((blockHtml, idx) => {
+    joined = joined.replace(`@@CODEBLOCK_${idx}@@`, blockHtml);
+  });
+  return joined;
+}
+
+function formatTime(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    return d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  } catch (_) {
+    return '';
+  }
+}
+
+function getActiveRoom() {
+  return store.rooms.find((r) => r.id === store.activeRoomId) || store.rooms[0] || null;
+}
+
+function getAgentMeta(agentId) {
+  return (
+    store.agents.find((a) => a.id === agentId) || {
+      id: agentId,
+      name: agentId,
+      handle: `@${agentId}`,
+      color: '#191c1e',
+      softBg: '#ebe8df',
+      badge: 'AI Agent'
+    }
+  );
+}
+
+/* Rendering */
+function renderRooms() {
+  const container = $('room-list');
+  container.innerHTML = '';
+  for (const room of store.rooms) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `room-item ${room.id === store.activeRoomId ? 'active' : ''}`;
+    btn.innerHTML = `
+      <div class="room-item-name">${escapeHtml(room.name)}</div>
+      <div class="room-item-meta">메시지 ${room.messages.length}개</div>
+    `;
+    btn.addEventListener('click', () => {
+      if (store.isStreaming) return;
+      store.activeRoomId = room.id;
+      renderRooms();
+      renderActiveRoomHeader();
+      renderMessages();
+    });
+    container.appendChild(btn);
+  }
+}
+
+function renderActiveRoomHeader() {
+  const room = getActiveRoom();
+  if (!room) return;
+  $('active-room-name').textContent = room.name;
+  $('active-room-topic').textContent = room.topic;
+}
+
+function renderAgents() {
+  const container = $('agent-list');
+  container.innerHTML = '';
+  const clis = (store.cliStatus && store.cliStatus.clis) || {};
+  const execMode = store.settings.executionMode || 'auto';
+
+  for (const agent of store.agents) {
+    const cli = clis[agent.id] || {};
+    const isLive = execMode !== 'demo_only' && Boolean(cli.installed);
+
+    const card = document.createElement('div');
+    card.className = `agent-card ${agent.enabled ? '' : 'disabled'}`;
+    card.innerHTML = `
+      <div class="agent-card-top">
+        <div class="agent-identity">
+          <span class="agent-dot" style="background:${escapeHtml(agent.color)}"></span>
+          <span class="agent-name">${escapeHtml(agent.name)}</span>
+          <span class="agent-handle">${escapeHtml(agent.handle)}</span>
+        </div>
+        <label class="switch" title="단톡방 참여 켜기/끄기">
+          <input type="checkbox" ${agent.enabled ? 'checked' : ''} data-agent-toggle="${escapeHtml(agent.id)}" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="agent-role-badge">${escapeHtml(agent.badge)}</div>
+      <div class="agent-cli-row">
+        <span class="cli-pill ${isLive ? 'live' : 'sim'}">
+          ${isLive ? `● 구독 CLI 연결됨 (${escapeHtml(cli.variant)})` : '○ 미리보기 (PC에서 CLI 연결)'}
+        </span>
+      </div>
+    `;
+
+    const checkbox = card.querySelector('input[type="checkbox"]');
+    checkbox.addEventListener('change', async (e) => {
+      agent.enabled = e.target.checked;
+      renderAgents();
+      await saveSettings({ agents: store.agents });
+    });
+
+    container.appendChild(card);
+
+    // Update modal badges too
+    const modalBadge = $(`guide-status-${agent.id}`);
+    if (modalBadge) {
+      modalBadge.className = `cli-pill ${cli.installed ? 'live' : 'sim'}`;
+      modalBadge.textContent = cli.installed
+        ? `설치 감지됨 (${cli.variant})`
+        : '본인 Windows PC에서 설치 필요';
+    }
+  }
+}
+
+function renderPresets() {
+  const strip = $('preset-strip');
+  strip.querySelectorAll('.preset-chip').forEach((n) => n.remove());
+
+  for (const preset of store.quickPrompts) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'preset-chip';
+    btn.textContent = preset.label;
+    btn.addEventListener('click', () => {
+      if (store.isStreaming) return;
+      setChatMode(preset.mode || 'debate');
+      $('chat-input').value = preset.prompt;
+      $('chat-input').focus();
+    });
+    strip.appendChild(btn);
+  }
+}
+
+function createMessageDom(msg) {
+  const row = document.createElement('div');
+  row.className = `msg-row ${msg.role}`;
+  row.dataset.messageId = msg.id;
+
+  if (msg.role === 'system') {
+    row.innerHTML = `<div class="system-banner">${renderMarkdown(msg.content)}</div>`;
+    return row;
+  }
+
+  if (msg.role === 'user') {
+    row.innerHTML = `
+      <div class="msg-meta">
+        <span class="msg-time">${formatTime(msg.timestamp)}</span>
+        <span class="msg-sender">${escapeHtml(msg.senderName || 'PD (나)')}</span>
+      </div>
+      <div class="msg-bubble">${renderMarkdown(msg.content)}</div>
+    `;
+    return row;
+  }
+
+  const agentMeta = getAgentMeta(msg.agentId);
+  const roundBadge = msg.round
+    ? `<span class="msg-round-tag">Round ${msg.round}</span>`
+    : '';
+  const srcLabel =
+    msg.source === 'live-cli'
+      ? '<span class="msg-round-tag" style="color:var(--status-ok)">구독 CLI</span>'
+      : '';
+
+  row.innerHTML = `
+    <div class="msg-meta">
+      <span class="agent-dot" style="background:${escapeHtml(msg.color || agentMeta.color)}"></span>
+      <span class="msg-sender">${escapeHtml(msg.senderName)}</span>
+      <span class="msg-role-tag" style="background:${escapeHtml(agentMeta.softBg)};color:${escapeHtml(msg.color || agentMeta.color)}">
+        ${escapeHtml(msg.badge || agentMeta.badge)}
+      </span>
+      ${roundBadge}
+      ${srcLabel}
+      <span class="msg-time">${formatTime(msg.timestamp)}</span>
+    </div>
+    <div class="msg-bubble">${renderMarkdown(msg.content)}</div>
+    <div class="msg-actions">
+      <button class="delegate-inline-btn" type="button">+ 이 의견으로 ${escapeHtml(msg.senderName)}에게 일 맡기기</button>
+    </div>
+  `;
+
+  const delegateBtn = row.querySelector('.delegate-inline-btn');
+  if (delegateBtn) {
+    delegateBtn.addEventListener('click', () => {
+      openTaskFormFromMessage(msg);
+    });
+  }
+
+  return row;
+}
+
+function renderMessages() {
+  const stream = $('messages-stream');
+  stream.innerHTML = '';
+  const room = getActiveRoom();
+  if (!room) return;
+
+  let lastRound = null;
+  for (const msg of room.messages) {
+    if (msg.role === 'user') {
+      lastRound = null;
+    }
+    if (msg.round && msg.round !== lastRound) {
+      lastRound = msg.round;
+      const divider = document.createElement('div');
+      divider.className = 'round-divider';
+      divider.textContent =
+        msg.round === 1 ? 'Round 1 · 각자 아이디어 & 초기 분석' : `Round ${msg.round} · 서로의 발언 비평 & 최종 합의`;
+      stream.appendChild(divider);
+    }
+    stream.appendChild(createMessageDom(msg));
+  }
+  stream.scrollTop = stream.scrollHeight;
+}
+
+function openTaskFormFromMessage(msg) {
+  switchWorkbenchTab('tasks');
+  const form = $('task-create-form');
+  form.classList.remove('hidden');
+
+  const defaultExt = msg.agentId === 'gpt' ? 'xml' : msg.agentId === 'muse' ? 'py' : 'md';
+  const defaultName =
+    msg.agentId === 'gpt'
+      ? 'ep01-short/mujoco_sim.xml'
+      : msg.agentId === 'muse'
+        ? 'ep01-short/blender_scene.py'
+        : 'ep01-short/production_plan.md';
+
+  $('task-assignee-select').value = msg.agentId || 'gemini';
+  $('task-title-input').value = `${msg.senderName} 제안 기반 쇼츠 산출물(.${defaultExt}) 제작`;
+  $('task-file-input').value = defaultName;
+  $('task-instruction-input').value = `다음 단톡방 발언을 실제 실행/활용 가능한 완성 파일로 작성해 저장해 주세요:\n\n${(
+    msg.content || ''
+  ).slice(0, 600)}`;
+  $('task-title-input').focus();
+}
+
+function renderTasks() {
+  $('task-count').textContent = String(store.tasks.length);
+  const container = $('task-cards');
+  container.innerHTML = '';
+
+  if (store.tasks.length === 0) {
+    container.innerHTML =
+      '<p style="font-size:12.5px;color:var(--ink-muted)">등록된 업무가 없습니다. [+ 새 업무]나 채팅 말풍선의 [+ 일 맡기기]를 눌러 추가하세요.</p>';
+    return;
+  }
+
+  const statusLabels = {
+    pending: '대기 중',
+    running: '작업 중...',
+    done: '파일 생성 완료',
+    failed: '오류'
+  };
+
+  for (const task of store.tasks) {
+    const agent = getAgentMeta(task.assignee);
+    const card = document.createElement('div');
+    card.className = 'task-card';
+    card.innerHTML = `
+      <div class="task-card-header">
+        <div class="task-title">${escapeHtml(task.title)}</div>
+        <span class="task-status-badge ${escapeHtml(task.status)}">
+          ${escapeHtml(statusLabels[task.status] || task.status)}
+        </span>
+      </div>
+      <div class="task-meta-row">
+        <span style="font-weight:700;color:${escapeHtml(agent.color)}">
+          ● ${escapeHtml(agent.name)} (${escapeHtml(agent.handle)})
+        </span>
+        <span class="task-file-path" title="${escapeHtml(task.targetFile)}">${escapeHtml(task.targetFile)}</span>
+      </div>
+      <div class="task-desc">${escapeHtml(task.instruction)}</div>
+      <div class="task-footer-btns">
+        <button class="run-task-btn" type="button" ${task.status === 'running' ? 'disabled' : ''}>
+          ${task.status === 'running' ? 'AI가 파일 작성 중...' : task.status === 'done' ? '다시 실행하여 갱신' : '실행하여 파일 생성'}
+        </button>
+        ${
+          task.status === 'done'
+            ? '<button class="ghost-btn btn-view-output" type="button">파일 보기</button>'
+            : ''
+        }
+        <button class="ghost-btn btn-del-task" type="button" title="업무 삭제">삭제</button>
+      </div>
+    `;
+
+    card.querySelector('.run-task-btn').addEventListener('click', () => runSingleTask(task.id));
+    const viewBtn = card.querySelector('.btn-view-output');
+    if (viewBtn) {
+      viewBtn.addEventListener('click', async () => {
+        switchWorkbenchTab('files');
+        await selectAndLoadFile(task.targetFile);
+      });
+    }
+    card.querySelector('.btn-del-task').addEventListener('click', () => deleteTask(task.id));
+
+    container.appendChild(card);
+  }
+}
+
+function renderFiles() {
+  $('file-count').textContent = String(store.files.length);
+  $('workspace-dir-label').textContent = `저장 폴더: ${store.settings.workspaceDir || './workspace'}`;
+
+  const list = $('file-list');
+  list.innerHTML = '';
+
+  if (store.files.length === 0) {
+    list.innerHTML =
+      '<p style="font-size:12px;color:var(--ink-muted)">아직 생성된 산출물 파일이 없습니다. [업무 분담] 탭에서 [전체 실행]을 눌러 보세요!</p>';
+    return;
+  }
+
+  for (const f of store.files) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `file-item ${f.path === store.selectedFilePath ? 'active' : ''}`;
+    const kb = Math.max(1, Math.round((f.size || 0) / 1024));
+    btn.innerHTML = `
+      <span class="file-item-name">${escapeHtml(f.path)}</span>
+      <span style="font-size:11px;color:var(--ink-muted);white-space:nowrap">${kb} KB</span>
+    `;
+    btn.addEventListener('click', () => selectAndLoadFile(f.path));
+    list.appendChild(btn);
+  }
+}
+
+async function selectAndLoadFile(relPath) {
+  try {
+    const res = await fetch(`/api/files/content?path=${encodeURIComponent(relPath)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '파일 읽기 실패');
+    store.selectedFilePath = data.path;
+    store.selectedFileContent = data.content;
+    $('preview-file-name').textContent = data.path;
+    $('preview-file-body').textContent = data.content;
+    renderFiles();
+  } catch (err) {
+    $('preview-file-name').textContent = '파일 열기 오류';
+    $('preview-file-body').textContent = err.message;
+  }
+}
+
+/* Actions */
+function setChatMode(mode) {
+  store.chatMode = mode;
+  $('mode-roundtable').classList.toggle('active', mode === 'roundtable');
+  $('mode-debate').classList.toggle('active', mode === 'debate');
+}
+
+function switchWorkbenchTab(tabName) {
+  document.querySelectorAll('.wb-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === tabName);
+  });
+  document.querySelectorAll('.wb-pane').forEach((pane) => {
+    pane.classList.toggle('active', pane.id === `pane-${tabName}`);
+  });
+}
+
+async function sendGroupChatMessage(rawText) {
+  const message = (rawText || '').trim();
+  const room = getActiveRoom();
+  if (!message || !room || store.isStreaming) return;
+
+  store.isStreaming = true;
+  $('btn-send-chat').disabled = true;
+  $('btn-send-chat').textContent = '토론 진행 중...';
+  $('chat-input').value = '';
+
+  const streamEl = $('messages-stream');
+  const liveBubbles = new Map();
+
+  try {
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId: room.id,
+        message,
+        mode: store.chatMode,
+        rounds: store.chatMode === 'debate' ? 2 : 1
+      })
+    });
+
+    if (!res.ok || !res.body) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || '단톡방 전송 실패');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    const handleSseBlock = (block) => {
+      const lines = block.split(/\r?\n/);
+      let eventName = 'message';
+      let dataStr = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+      }
+      if (!dataStr) return;
+      let payload;
+      try {
+        payload = JSON.parse(dataStr);
+      } catch (_) {
+        return;
+      }
+
+      if (eventName === 'user_message') {
+        room.messages.push(payload.message);
+        streamEl.appendChild(createMessageDom(payload.message));
+        streamEl.scrollTop = streamEl.scrollHeight;
+      } else if (eventName === 'round_start') {
+        const divider = document.createElement('div');
+        divider.className = 'round-divider';
+        divider.textContent =
+          payload.round === 1
+            ? 'Round 1 · 각자 아이디어 & 초기 분석'
+            : `Round ${payload.round} · 서로의 발언 비평 & 최종 합의`;
+        streamEl.appendChild(divider);
+        streamEl.scrollTop = streamEl.scrollHeight;
+      } else if (eventName === 'agent_start') {
+        const placeholderMsg = {
+          id: payload.messageId,
+          role: 'agent',
+          agentId: payload.agentId,
+          senderName: payload.senderName,
+          badge: payload.badge,
+          color: payload.color,
+          round: payload.totalRounds > 1 ? payload.round : null,
+          source: payload.source,
+          timestamp: new Date().toISOString(),
+          content: `_${payload.senderName}가 앞선 대화를 읽고 의견을 정리하고 있습니다..._`
+        };
+        const dom = createMessageDom(placeholderMsg);
+        streamEl.appendChild(dom);
+        liveBubbles.set(payload.messageId, { dom, rawText: '' });
+        streamEl.scrollTop = streamEl.scrollHeight;
+      } else if (eventName === 'agent_delta') {
+        const entry = liveBubbles.get(payload.messageId);
+        if (entry) {
+          entry.rawText += payload.delta;
+          const bubble = entry.dom.querySelector('.msg-bubble');
+          if (bubble) bubble.innerHTML = renderMarkdown(entry.rawText);
+          streamEl.scrollTop = streamEl.scrollHeight;
+        }
+      } else if (eventName === 'agent_done') {
+        room.messages.push(payload.message);
+        const existing = liveBubbles.get(payload.message.id);
+        const finalDom = createMessageDom(payload.message);
+        if (existing && existing.dom.parentNode) {
+          existing.dom.parentNode.replaceChild(finalDom, existing.dom);
+        } else {
+          streamEl.appendChild(finalDom);
+        }
+        liveBubbles.delete(payload.message.id);
+        renderRooms();
+        streamEl.scrollTop = streamEl.scrollHeight;
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sepIdx;
+      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        if (block.trim()) handleSseBlock(block);
+      }
+    }
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    store.isStreaming = false;
+    $('btn-send-chat').disabled = false;
+    $('btn-send-chat').textContent = '단톡 전송';
+  }
+}
+
+async function runSingleTask(taskId) {
+  const task = store.tasks.find((t) => t.id === taskId);
+  if (!task || task.status === 'running') return;
+  task.status = 'running';
+  renderTasks();
+
+  try {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/run`, {
+      method: 'POST'
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '업무 실행 실패');
+
+    const idx = store.tasks.findIndex((t) => t.id === taskId);
+    if (idx !== -1) store.tasks[idx] = data.task;
+    if (Array.isArray(data.files)) store.files = data.files;
+    if (data.room) {
+      const rIdx = store.rooms.findIndex((r) => r.id === data.room.id);
+      if (rIdx !== -1) store.rooms[rIdx] = data.room;
+    }
+
+    renderTasks();
+    renderFiles();
+    renderRooms();
+    renderMessages();
+    await selectAndLoadFile(data.task.targetFile);
+  } catch (err) {
+    task.status = 'failed';
+    renderTasks();
+    alert(`업무 실행 오류: ${err.message}`);
+  }
+}
+
+async function runAllTasks() {
+  const btn = $('btn-run-all-tasks');
+  btn.disabled = true;
+  btn.textContent = '순차 실행 중...';
+  try {
+    for (const task of [...store.tasks]) {
+      await runSingleTask(task.id);
+    }
+    switchWorkbenchTab('files');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '전체 실행';
+  }
+}
+
+async function deleteTask(taskId) {
+  await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
+  store.tasks = store.tasks.filter((t) => t.id !== taskId);
+  renderTasks();
+}
+
+async function refreshCliStatus() {
+  const res = await fetch('/api/status');
+  const data = await res.json();
+  store.cliStatus = data;
+  renderAgents();
+}
+
+async function saveSettings(partial) {
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(partial)
+  });
+  const data = await res.json();
+  if (res.ok) {
+    store.settings = data.settings;
+    store.agents = data.agents;
+    store.cliStatus = data.cliStatus;
+    store.files = data.files || store.files;
+    renderAgents();
+    renderFiles();
+  }
+}
+
+async function bootstrap() {
+  const res = await fetch('/api/bootstrap');
+  const data = await res.json();
+  store.settings = data.settings || {};
+  store.cliStatus = data.cliStatus || { clis: {} };
+  store.agents = data.agents || [];
+  store.rooms = data.rooms || [];
+  store.activeRoomId = store.rooms[0] ? store.rooms[0].id : null;
+  store.tasks = data.tasks || [];
+  store.files = data.files || [];
+  store.quickPrompts = data.quickPrompts || [];
+
+  renderRooms();
+  renderActiveRoomHeader();
+  renderAgents();
+  renderPresets();
+  renderMessages();
+  renderTasks();
+  renderFiles();
+
+  if (store.files.length > 0) {
+    await selectAndLoadFile(store.files[0].path);
+  }
+}
+
+/* Wire DOM Events */
+document.addEventListener('DOMContentLoaded', () => {
+  bootstrap();
+
+  // Mode buttons
+  $('mode-roundtable').addEventListener('click', () => setChatMode('roundtable'));
+  $('mode-debate').addEventListener('click', () => setChatMode('debate'));
+
+  // Mention chips
+  document.querySelectorAll('.mention-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const input = $('chat-input');
+      const token = chip.dataset.mention || '';
+      input.value = token + input.value.replace(/^@(전체|gemini|gpt|muse)\s+/i, '');
+      input.focus();
+    });
+  });
+
+  // Chat submit & Enter key
+  $('chat-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    sendGroupChatMessage($('chat-input').value);
+  });
+
+  $('chat-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendGroupChatMessage($('chat-input').value);
+    }
+  });
+
+  // Clear chat
+  $('btn-clear-chat').addEventListener('click', async () => {
+    const room = getActiveRoom();
+    if (!room || store.isStreaming) return;
+    const res = await fetch(`/api/rooms/${encodeURIComponent(room.id)}/clear`, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.room) {
+      const idx = store.rooms.findIndex((r) => r.id === room.id);
+      if (idx !== -1) store.rooms[idx] = data.room;
+      renderRooms();
+      renderMessages();
+    }
+  });
+
+  // Workbench tabs
+  document.querySelectorAll('.wb-tab').forEach((tab) => {
+    tab.addEventListener('click', () => switchWorkbenchTab(tab.dataset.tab));
+  });
+
+  // Task Form
+  $('btn-toggle-task-form').addEventListener('click', () => {
+    $('task-create-form').classList.toggle('hidden');
+  });
+  $('btn-cancel-task').addEventListener('click', () => {
+    $('task-create-form').classList.add('hidden');
+  });
+  $('task-create-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const room = getActiveRoom();
+    const payload = {
+      roomId: room ? room.id : null,
+      title: $('task-title-input').value,
+      assignee: $('task-assignee-select').value,
+      targetFile: $('task-file-input').value,
+      instruction: $('task-instruction-input').value
+    };
+    const res = await fetch('/api/tasks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (res.ok && data.task) {
+      store.tasks.unshift(data.task);
+      $('task-create-form').reset();
+      $('task-file-input').value = 'ep01-short/04_custom_output.md';
+      $('task-create-form').classList.add('hidden');
+      renderTasks();
+    }
+  });
+
+  $('btn-run-all-tasks').addEventListener('click', runAllTasks);
+
+  // Files actions
+  $('btn-refresh-files').addEventListener('click', async () => {
+    const res = await fetch('/api/files');
+    const data = await res.json();
+    if (res.ok) {
+      store.files = data.files || [];
+      renderFiles();
+    }
+  });
+
+  $('btn-copy-file').addEventListener('click', async () => {
+    if (!store.selectedFileContent) return;
+    await navigator.clipboard.writeText(store.selectedFileContent);
+    $('btn-copy-file').textContent = '복사됨!';
+    setTimeout(() => {
+      $('btn-copy-file').textContent = '복사';
+    }, 1200);
+  });
+
+  $('btn-download-file').addEventListener('click', () => {
+    if (!store.selectedFilePath || !store.selectedFileContent) return;
+    const blob = new Blob([store.selectedFileContent], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = store.selectedFilePath.split('/').pop() || 'output.txt';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  // Modals
+  $('btn-open-cli-guide').addEventListener('click', () => {
+    refreshCliStatus();
+    $('modal-cli-guide').classList.remove('hidden');
+  });
+
+  $('btn-recheck-in-modal').addEventListener('click', refreshCliStatus);
+  $('btn-refresh-cli').addEventListener('click', refreshCliStatus);
+
+  $('btn-open-settings').addEventListener('click', () => {
+    $('setting-exec-mode').value = store.settings.executionMode || 'auto';
+    $('setting-workspace-dir').value = store.settings.workspaceDir || '';
+    $('setting-system-brief').value = store.settings.systemBrief || '';
+    $('modal-settings').classList.remove('hidden');
+  });
+
+  $('btn-save-settings').addEventListener('click', async () => {
+    await saveSettings({
+      executionMode: $('setting-exec-mode').value,
+      workspaceDir: $('setting-workspace-dir').value,
+      systemBrief: $('setting-system-brief').value
+    });
+    $('modal-settings').classList.add('hidden');
+  });
+
+  $('btn-new-room').addEventListener('click', () => {
+    $('modal-new-room').classList.remove('hidden');
+    $('new-room-name-input').focus();
+  });
+
+  $('new-room-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const res = await fetch('/api/rooms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: $('new-room-name-input').value,
+        topic: $('new-room-topic-input').value
+      })
+    });
+    const data = await res.json();
+    if (res.ok && data.room) {
+      store.rooms.unshift(data.room);
+      store.activeRoomId = data.room.id;
+      $('new-room-form').reset();
+      $('modal-new-room').classList.add('hidden');
+      renderRooms();
+      renderActiveRoomHeader();
+      renderMessages();
+    }
+  });
+
+  document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $(btn.dataset.closeModal).classList.add('hidden');
+    });
+  });
+
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(btn.dataset.copy);
+      const prev = btn.textContent;
+      btn.textContent = '복사됨';
+      setTimeout(() => {
+        btn.textContent = prev;
+      }, 1200);
+    });
+  });
+});

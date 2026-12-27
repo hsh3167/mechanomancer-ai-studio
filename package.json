@@ -1,0 +1,14 @@
+{
+  "name": "mechanomancer-ai-studio",
+  "version": "1.0.0",
+  "description": "Zero-API-cost Multi-AI Group Chat & Task Delegation Studio powered by subscription CLIs (ChatGPT Codex, Google Gemini/Antigravity, Meta Muse Code) for Mechanomancer YouTube Shorts production.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
