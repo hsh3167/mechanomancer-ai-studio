@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const { normalizeUsageObject } = require('./usageTracker');
 
 const IS_WIN = process.platform === 'win32';
 const IS_REMOTE_PREVIEW_SANDBOX = Boolean(
@@ -37,10 +38,6 @@ function getWindowsCandidatePaths(binaryName) {
       path.join(userProfile, '.muse', 'bin', 'muse.exe'),
       path.join(userProfile, '.local', 'bin', 'muse.exe'),
       path.join(appData, 'npm', 'muse.cmd')
-    ],
-    claude: [
-      path.join(userProfile, '.local', 'bin', 'claude.exe'),
-      path.join(appData, 'npm', 'claude.cmd')
     ]
   };
 
@@ -49,8 +46,6 @@ function getWindowsCandidatePaths(binaryName) {
 
 function locateBinary(binaryName) {
   if (!binaryName) return null;
-
-  // If user configured an explicit absolute path
   if (path.isAbsolute(binaryName) && fs.existsSync(binaryName)) {
     return binaryName;
   }
@@ -68,7 +63,6 @@ function locateBinary(binaryName) {
         .map((l) => l.trim())
         .filter(Boolean);
       if (IS_WIN) {
-        // Prefer .exe or .cmd over extensionless bash shims on Windows Node.js
         const preferred =
           lines.find((l) => l.toLowerCase().endsWith('.exe')) ||
           lines.find((l) => l.toLowerCase().endsWith('.cmd')) ||
@@ -78,14 +72,10 @@ function locateBinary(binaryName) {
         return lines[0];
       }
     }
-  } catch (_) {
-    // Ignore lookup error and try fallback candidate paths
-  }
+  } catch (_) {}
 
   const winCandidates = getWindowsCandidatePaths(binaryName);
-  if (winCandidates.length > 0) {
-    return winCandidates[0];
-  }
+  if (winCandidates.length > 0) return winCandidates[0];
 
   if (!IS_WIN) {
     const home = os.homedir();
@@ -108,8 +98,6 @@ function detectAllClis(customPaths = {}) {
   const geminiLegacyBin = agyBin ? null : locateBinary('gemini');
   const museBin = locateBinary(customPaths.muse || 'muse');
 
-  // Inside the cloud remote preview VM, default to interactive preview simulation
-  // because the user's personal Windows OAuth tokens live on their Windows PC.
   const onRemotePreview = IS_REMOTE_PREVIEW_SANDBOX;
 
   return {
@@ -132,7 +120,7 @@ function detectAllClis(customPaths = {}) {
         installCmdWin: 'irm https://antigravity.google/cli/install.ps1 | iex',
         loginCmdWin: 'agy',
         docsNote:
-          '2026.06부터 Google AI Pro / 무료 계정은 Antigravity CLI(agy)로 통합 (기존 gemini CLI도 자동 호환)'
+          'Google AI Pro / 무료 계정 공식 Antigravity CLI (기존 gemini CLI도 자동 호환)'
       },
       muse: {
         installed: Boolean(museBin) && !onRemotePreview,
@@ -140,8 +128,7 @@ function detectAllClis(customPaths = {}) {
         variant: 'muse',
         installCmdWin: 'irm https://dev.meta.ai/install.ps1 | iex',
         loginCmdWin: 'muse',
-        docsNote:
-          '첫 실행 시 브라우저에서 Meta Muse 계정으로 로그인 (/blender, 3D 에셋 기능 내장)'
+        docsNote: '첫 실행 시 브라우저에서 Meta Muse 계정으로 로그인'
       }
     }
   };
@@ -184,6 +171,11 @@ function stripAnsi(text) {
   );
 }
 
+/**
+ * OpenAI Codex CLI (`codex exec --json ... -o <outFile> -`)
+ * Note: omits --ephemeral so Codex persists rate_limits (5h & weekly used_percent)
+ * to ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, while --json streams exact turn.completed.usage!
+ */
 async function runCodex({ binPath, prompt, workspaceDir, allowWrite, timeoutMs = 240000 }) {
   const outFile = path.join(
     os.tmpdir(),
@@ -191,8 +183,8 @@ async function runCodex({ binPath, prompt, workspaceDir, allowWrite, timeoutMs =
   );
 
   const args = allowWrite
-    ? ['exec', '-s', 'workspace-write', '--skip-git-repo-check', '-C', workspaceDir, '-o', outFile, '-']
-    : ['exec', '-s', 'read-only', '--skip-git-repo-check', '--ephemeral', '-C', workspaceDir, '-o', outFile, '-'];
+    ? ['exec', '--json', '-s', 'workspace-write', '--skip-git-repo-check', '-C', workspaceDir, '-o', outFile, '-']
+    : ['exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '-C', workspaceDir, '-o', outFile, '-'];
 
   return new Promise((resolve, reject) => {
     const child = spawnCrossPlatform(binPath, args, { cwd: workspaceDir });
@@ -236,7 +228,29 @@ async function runCodex({ binPath, prompt, workspaceDir, allowWrite, timeoutMs =
         return reject(new Error('Codex CLI 응답 시간이 초과되었습니다 (4분).'));
       }
 
-      const finalResponse = fileOutput || stripAnsi(stdout).trim();
+      // Parse JSONL events from stdout for turn.completed.usage & backup message items
+      let rawUsage = null;
+      const jsonMessages = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) continue;
+        try {
+          const evt = JSON.parse(trimmed);
+          if (evt.usage) {
+            rawUsage = evt.usage;
+          }
+          if (evt.type === 'item.completed' && evt.item && typeof evt.item.text === 'string') {
+            jsonMessages.push(evt.item.text);
+          } else if (evt.message && typeof evt.message.content === 'string') {
+            jsonMessages.push(evt.message.content);
+          }
+        } catch (_) {}
+      }
+
+      const finalResponse =
+        fileOutput ||
+        (jsonMessages.length > 0 ? jsonMessages[jsonMessages.length - 1].trim() : stripAnsi(stdout).trim());
+
       if (code !== 0 && !finalResponse) {
         return reject(
           new Error(
@@ -244,7 +258,9 @@ async function runCodex({ binPath, prompt, workspaceDir, allowWrite, timeoutMs =
           )
         );
       }
-      resolve(finalResponse);
+
+      const usage = normalizeUsageObject(rawUsage || {}, prompt, finalResponse);
+      resolve({ text: finalResponse, usage });
     });
 
     child.stdin.write(prompt, 'utf8');
@@ -252,6 +268,10 @@ async function runCodex({ binPath, prompt, workspaceDir, allowWrite, timeoutMs =
   });
 }
 
+/**
+ * Google Antigravity CLI (`agy --input-format stream-json --output-format stream-json`)
+ * Captures exact result.usage: { input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens }
+ */
 async function runAgy({ binPath, prompt, workspaceDir, allowWrite, onDelta, timeoutMs = 240000 }) {
   const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
   if (allowWrite) {
@@ -263,6 +283,7 @@ async function runAgy({ binPath, prompt, workspaceDir, allowWrite, onDelta, time
     let buffer = '';
     let streamedText = '';
     let finalResultText = '';
+    let rawUsage = null;
     let errorMessage = '';
     let stderr = '';
     let timedOut = false;
@@ -280,21 +301,27 @@ async function runAgy({ binPath, prompt, workspaceDir, allowWrite, onDelta, time
       if (!trimmed.startsWith('{')) return;
       try {
         const evt = JSON.parse(trimmed);
-        if (evt.event === 'step_update' && evt.step_update && evt.step_update.text_delta) {
-          streamedText += evt.step_update.text_delta;
-          if (typeof onDelta === 'function') {
-            onDelta(evt.step_update.text_delta);
+        if (evt.event === 'step_update' && evt.step_update) {
+          if (evt.step_update.text_delta) {
+            streamedText += evt.step_update.text_delta;
+            if (typeof onDelta === 'function') {
+              onDelta(evt.step_update.text_delta);
+            }
+          }
+          if (evt.step_update.usage) {
+            rawUsage = evt.step_update.usage;
           }
         } else if (evt.event === 'result' && evt.result) {
+          if (evt.result.usage) {
+            rawUsage = evt.result.usage;
+          }
           if (evt.result.status === 'ERROR') {
             errorMessage = evt.result.error || 'Antigravity CLI 오류';
           } else if (evt.result.response) {
             finalResultText = evt.result.response;
           }
         }
-      } catch (_) {
-        // Ignore non-JSON diagnostic lines
-      }
+      } catch (_) {}
     };
 
     child.stdout.on('data', (chunk) => {
@@ -334,7 +361,8 @@ async function runAgy({ binPath, prompt, workspaceDir, allowWrite, onDelta, time
           )
         );
       }
-      resolve(output);
+      const usage = normalizeUsageObject(rawUsage || {}, prompt, output);
+      resolve({ text: output, usage });
     });
 
     const payload = JSON.stringify({
@@ -351,7 +379,7 @@ async function runLegacyGemini({ binPath, prompt, workspaceDir, allowWrite, time
     '-p',
     'Read the complete instruction and context from stdin and respond directly in the requested format.',
     '--output-format',
-    'text'
+    'json'
   ];
   if (allowWrite) {
     args.push('--yolo');
@@ -387,7 +415,24 @@ async function runLegacyGemini({ binPath, prompt, workspaceDir, allowWrite, time
       if (timedOut) {
         return reject(new Error('Gemini CLI 응답 시간이 초과되었습니다 (4분).'));
       }
-      const output = stripAnsi(stdout).trim();
+      let output = stripAnsi(stdout).trim();
+      let rawUsage = {};
+      if (output.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(output);
+          if (typeof parsed.response === 'string') output = parsed.response.trim();
+          if (parsed.stats && parsed.stats.models) {
+            let inp = 0;
+            let out = 0;
+            for (const m of Object.values(parsed.stats.models)) {
+              inp += Number(m.tokens?.prompt || 0);
+              out += Number(m.tokens?.candidates || 0);
+            }
+            rawUsage = { input_tokens: inp, output_tokens: out, total_tokens: inp + out };
+          }
+        } catch (_) {}
+      }
+
       if (code !== 0 && !output) {
         return reject(
           new Error(
@@ -395,7 +440,8 @@ async function runLegacyGemini({ binPath, prompt, workspaceDir, allowWrite, time
           )
         );
       }
-      resolve(output);
+      const usage = normalizeUsageObject(rawUsage, prompt, output);
+      resolve({ text: output, usage });
     });
 
     child.stdin.write(prompt, 'utf8');
@@ -403,6 +449,10 @@ async function runLegacyGemini({ binPath, prompt, workspaceDir, allowWrite, time
   });
 }
 
+/**
+ * Meta Muse Code CLI (`muse exec --json --prompt-file ...`)
+ * Parses JSONL events (including run.usage) or plain stdout text gracefully.
+ */
 async function runMuse({ binPath, prompt, workspaceDir, allowWrite, timeoutMs = 240000 }) {
   const promptFile = path.join(
     os.tmpdir(),
@@ -413,6 +463,7 @@ async function runMuse({ binPath, prompt, workspaceDir, allowWrite, timeoutMs = 
   const args = allowWrite
     ? [
         'exec',
+        '--json',
         '--prompt-file',
         promptFile,
         '--disable-approval',
@@ -423,6 +474,7 @@ async function runMuse({ binPath, prompt, workspaceDir, allowWrite, timeoutMs = 
       ]
     : [
         'exec',
+        '--json',
         '--prompt-file',
         promptFile,
         '--disable-request-user-input',
@@ -467,15 +519,46 @@ async function runMuse({ binPath, prompt, workspaceDir, allowWrite, timeoutMs = 
       if (timedOut) {
         return reject(new Error('Muse Code CLI 응답 시간이 초과되었습니다 (4분).'));
       }
-      const output = stripAnsi(stdout).trim();
-      if (code !== 0 && !output) {
+
+      const rawClean = stripAnsi(stdout).trim();
+      let extractedText = '';
+      let deltaBuffer = '';
+      let rawUsage = null;
+      const nonJsonLines = [];
+
+      for (const line of rawClean.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (trimmed.startsWith('{')) {
+          try {
+            const evt = JSON.parse(trimmed);
+            if (evt.usage) rawUsage = evt.usage;
+            if (evt.run && evt.run.usage) rawUsage = evt.run.usage;
+            if (evt.type === 'run.usage' && evt.data) rawUsage = evt.data;
+
+            if (typeof evt.response === 'string') extractedText = evt.response;
+            else if (typeof evt.text === 'string') extractedText = evt.text;
+            else if (typeof evt.delta === 'string') deltaBuffer += evt.delta;
+            else if (evt.message && typeof evt.message.content === 'string') {
+              extractedText = evt.message.content;
+            }
+            continue;
+          } catch (_) {}
+        }
+        nonJsonLines.push(line);
+      }
+
+      const finalOutput = (extractedText || deltaBuffer || nonJsonLines.join('\n')).trim();
+      if (code !== 0 && !finalOutput) {
         return reject(
           new Error(
             `Muse Code CLI 오류 (code ${code}): ${stripAnsi(stderr).trim() || '터미널에서 muse 실행 후 /login 으로 로그인하세요.'}`
           )
         );
       }
-      resolve(output);
+
+      const usage = normalizeUsageObject(rawUsage || {}, prompt, finalOutput);
+      resolve({ text: finalOutput, usage });
     });
 
     child.stdin.end();

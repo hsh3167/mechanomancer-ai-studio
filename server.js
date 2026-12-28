@@ -13,6 +13,11 @@ const {
 } = require('./src/presets');
 const { detectAllClis, invokeAgentCli } = require('./src/cliAdapters');
 const { simulateChatReply, simulateTaskArtifact } = require('./src/simulator');
+const {
+  estimateTokensFromText,
+  summarizeLedgerEvents,
+  fetchSubscriptionQuotas
+} = require('./src/usageTracker');
 
 const PORT = Number(process.env.PORT || 3456);
 const ROOT_DIR = __dirname;
@@ -55,6 +60,7 @@ function createInitialState() {
       defaultWorkspaceRoot: DEFAULT_WORKSPACE_DIR,
       customCliPaths: { gpt: '', gemini: '', muse: '' }
     },
+    usageEvents: [],
     agents: BASE_AGENTS.map((a) => ({ ...a })),
     rooms: [
       {
@@ -73,7 +79,7 @@ function createInitialState() {
             senderName: 'AI Collaboration Studio',
             timestamp: new Date().toISOString(),
             content:
-              '단톡방이 개설되었습니다. 좌측 **[+ 새 프로젝트 방]**을 누르면 **유튜브 쇼츠 · 코딩/웹/3D 게임 · 로봇/AMR 설계 · 범용 기획/문서** 등 원하는 프로젝트별 작업 폴더와 AI 역할을 각각 따로 세팅해 동시에 운영할 수 있습니다!'
+              '단톡방이 개설되었습니다. 좌측 **[+ 새 프로젝트 방]**으로 여러 프로젝트를 동시에 운영하고, 좌측 각 AI 카드와 **[구독 토큰 & 한도 현황]**에서 AI별 토큰·구독 사용량을 실시간으로 확인하세요!'
           }
         ]
       }
@@ -95,6 +101,7 @@ function createInitialState() {
 
 function migrateLoadedState(parsed) {
   if (!parsed.settings) parsed.settings = {};
+  if (!Array.isArray(parsed.usageEvents)) parsed.usageEvents = [];
   if (!parsed.settings.defaultWorkspaceRoot) {
     parsed.settings.defaultWorkspaceRoot = parsed.settings.workspaceDir || DEFAULT_WORKSPACE_DIR;
   }
@@ -350,6 +357,28 @@ function shouldUseLiveCli(agentId, cliDetection) {
   return Boolean(info && info.installed && info.binaryPath);
 }
 
+function recordTurnUsage({ agentId, roomId, kind, source, usage }) {
+  if (!usage) return;
+  if (!Array.isArray(state.usageEvents)) state.usageEvents = [];
+  state.usageEvents.push({
+    id: makeId('use'),
+    timestamp: new Date().toISOString(),
+    agentId,
+    roomId,
+    kind, // 'chat' | 'task'
+    source, // 'live-cli' | 'preview-sim'
+    inputTokens: Number(usage.inputTokens || 0),
+    outputTokens: Number(usage.outputTokens || 0),
+    reasoningTokens: Number(usage.reasoningTokens || 0),
+    cachedTokens: Number(usage.cachedTokens || 0),
+    totalTokens: Number(usage.totalTokens || 0),
+    estimated: Boolean(usage.estimated)
+  });
+  if (state.usageEvents.length > 2000) {
+    state.usageEvents = state.usageEvents.slice(-2000);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -366,11 +395,34 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // 1b. Live Subscription Quota & Token Usage Ledger
+    if (req.method === 'GET' && pathname === '/api/usage') {
+      const detection = detectAllClis(state.settings.customCliPaths);
+      const usageSummary = summarizeLedgerEvents(state.usageEvents);
+      const quotas = await fetchSubscriptionQuotas(detection, usageSummary);
+      return sendJson(res, 200, {
+        usageSummary,
+        quotas,
+        recentEvents: (state.usageEvents || []).slice(-25).reverse()
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/usage/reset') {
+      state.usageEvents = [];
+      saveState(state);
+      const detection = detectAllClis(state.settings.customCliPaths);
+      const usageSummary = summarizeLedgerEvents(state.usageEvents);
+      const quotas = await fetchSubscriptionQuotas(detection, usageSummary);
+      return sendJson(res, 200, { usageSummary, quotas, recentEvents: [] });
+    }
+
     // 2. Full Studio Bootstrap
     if (req.method === 'GET' && pathname === '/api/bootstrap') {
       const detection = detectAllClis(state.settings.customCliPaths);
       const firstRoom = state.rooms[0];
       const files = firstRoom ? listWorkspaceFiles(getRoomWorkspaceDir(firstRoom)) : [];
+      const usageSummary = summarizeLedgerEvents(state.usageEvents);
+      const quotas = await fetchSubscriptionQuotas(detection, usageSummary);
       return sendJson(res, 200, {
         settings: state.settings,
         cliStatus: detection,
@@ -378,7 +430,9 @@ const server = http.createServer(async (req, res) => {
         agents: state.agents,
         rooms: state.rooms,
         tasks: state.tasks,
-        files
+        files,
+        usageSummary,
+        quotas
       });
     }
 
@@ -418,10 +472,9 @@ const server = http.createServer(async (req, res) => {
       };
       state.rooms.unshift(room);
 
-      const createdTasks = [];
       if (body.seedTasks !== false && Array.isArray(profile.taskTemplates)) {
         profile.taskTemplates.forEach((tpl) => {
-          const t = {
+          state.tasks.push({
             id: makeId('task'),
             roomId: room.id,
             title: tpl.title,
@@ -432,9 +485,7 @@ const server = http.createServer(async (req, res) => {
             executionSource: null,
             resultSummary: '',
             updatedAt: new Date().toISOString()
-          };
-          state.tasks.push(t);
-          createdTasks.push(t);
+          });
         });
       }
 
@@ -446,7 +497,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 4. Update Room Configuration (Preset, Workspace Folder, Charter, Per-Room AI Roles)
+    // 4. Update Room Configuration
     if (req.method === 'POST' && pathname.match(/^\/api\/rooms\/[^/]+\/config$/)) {
       const roomId = pathname.split('/')[3];
       const room = state.rooms.find((r) => r.id === roomId);
@@ -606,19 +657,20 @@ const server = http.createServer(async (req, res) => {
           });
 
           let replyText = '';
+          let turnUsage = null;
           let sourceTag = useLive ? 'live-cli' : 'preview-sim';
+          const prompt = buildConversationPrompt({
+            room,
+            roomAgents,
+            agent,
+            userMessage: content,
+            round,
+            totalRounds
+          });
 
           try {
             if (useLive) {
-              const prompt = buildConversationPrompt({
-                room,
-                roomAgents,
-                agent,
-                userMessage: content,
-                round,
-                totalRounds
-              });
-              replyText = await invokeAgentCli({
+              const cliRes = await invokeAgentCli({
                 agentId: agent.id,
                 cliInfo: cliDetection.clis[agent.id],
                 prompt,
@@ -630,8 +682,10 @@ const server = http.createServer(async (req, res) => {
                   }
                 }
               });
+              replyText = cliRes.text;
+              turnUsage = cliRes.usage;
             } else {
-              await new Promise((r) => setTimeout(r, 380));
+              await new Promise((r) => setTimeout(r, 360));
               const recentTranscript = room.messages
                 .slice(-4)
                 .map((m) => m.content)
@@ -644,12 +698,23 @@ const server = http.createServer(async (req, res) => {
                 totalRounds,
                 recentTranscript
               });
+              turnUsage = estimateTokensFromText(prompt, replyText);
             }
           } catch (err) {
             sourceTag = 'error';
             replyText = `⚠️ **${agent.name} CLI 호출 오류**: ${err.message}\n\n좌측 하단 **[Windows 구독 CLI 연결 가이드]**에서 설치 및 로그인(\`${
               cliDetection.clis[agent.id]?.loginCmdWin || agent.id
             }\`) 상태를 확인해 주세요.`;
+          }
+
+          if (turnUsage && sourceTag !== 'error') {
+            recordTurnUsage({
+              agentId: agent.id,
+              roomId: room.id,
+              kind: 'chat',
+              source: sourceTag,
+              usage: turnUsage
+            });
           }
 
           const savedMsg = {
@@ -662,6 +727,7 @@ const server = http.createServer(async (req, res) => {
             color: agent.color,
             round: totalRounds > 1 ? round : null,
             source: sourceTag,
+            usage: turnUsage,
             timestamp: new Date().toISOString(),
             content: replyText
           };
@@ -675,7 +741,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!aborted) {
-        sendEvent('stream_complete', { roomId: room.id });
+        const usageSummary = summarizeLedgerEvents(state.usageEvents);
+        const quotas = await fetchSubscriptionQuotas(cliDetection, usageSummary);
+        sendEvent('stream_complete', { roomId: room.id, usageSummary, quotas });
         res.end();
       }
       return;
@@ -735,17 +803,17 @@ const server = http.createServer(async (req, res) => {
       try {
         fs.mkdirSync(path.dirname(resolved), { recursive: true });
         let summaryText = '';
+        let turnUsage = null;
 
-        if (useLive) {
-          const roomContext = room
-            ? room.messages
-                .slice(-10)
-                .map((m) => `[${m.senderName}]: ${m.content}`)
-                .join('\n\n')
-            : '';
+        const roomContext = room
+          ? room.messages
+              .slice(-10)
+              .map((m) => `[${m.senderName}]: ${m.content}`)
+              .join('\n\n')
+          : '';
 
-          const charterBlock = (room && room.systemBrief ? room.systemBrief.trim() : '') + '\n\n';
-          const taskPrompt = `${charterBlock}[당신의 역할]
+        const charterBlock = (room && room.systemBrief ? room.systemBrief.trim() : '') + '\n\n';
+        const taskPrompt = `${charterBlock}[당신의 역할]
 ${agent.name} (${agent.badge}) — ${agent.rolePrompt}
 
 [단톡방 최근 합의 맥락]
@@ -759,14 +827,18 @@ ${roomContext}
 
 작업 폴더 내 "${relative}" 파일을 직접 생성·저장하고, 응답에도 파일의 완성된 전체 내용을 코드블록으로 함께 출력한 뒤 마지막에 2문장으로 작업 요약을 적어 주세요.`;
 
+        if (useLive) {
           const beforeMtime = fs.existsSync(resolved) ? fs.statSync(resolved).mtimeMs : 0;
-          const cliOutput = await invokeAgentCli({
+          const cliRes = await invokeAgentCli({
             agentId: agent.id,
             cliInfo: cliDetection.clis[agent.id],
             prompt: taskPrompt,
             workspaceDir: ws,
             allowWrite: true
           });
+
+          const cliOutput = cliRes.text;
+          turnUsage = cliRes.usage;
 
           const afterExists = fs.existsSync(resolved);
           const afterMtime = afterExists ? fs.statSync(resolved).mtimeMs : 0;
@@ -782,16 +854,27 @@ ${roomContext}
           summaryText = `${agent.name} (구독 CLI)가 \`${relative}\` 파일을 생성했습니다.`;
           task.resultSummary = cliOutput.slice(0, 500);
         } else {
-          await new Promise((r) => setTimeout(r, 480));
+          await new Promise((r) => setTimeout(r, 460));
           const simulated = simulateTaskArtifact({
             profileId: room ? room.profileId : 'mechanomancer',
             task,
             agent
           });
           fs.writeFileSync(resolved, simulated.fileContent, 'utf8');
+          turnUsage = estimateTokensFromText(taskPrompt, simulated.fileContent);
           task.executionSource = 'preview-sim';
           summaryText = simulated.summary;
           task.resultSummary = simulated.summary;
+        }
+
+        if (turnUsage) {
+          recordTurnUsage({
+            agentId: agent.id,
+            roomId: room ? room.id : null,
+            kind: 'task',
+            source: task.executionSource,
+            usage: turnUsage
+          });
         }
 
         task.status = 'done';
@@ -807,16 +890,21 @@ ${roomContext}
             badge: agent.badge,
             color: agent.color,
             source: task.executionSource,
+            usage: turnUsage,
             timestamp: new Date().toISOString(),
             content: `✅ **[위임 업무 완료: ${task.title}]**\n\n${summaryText}\n우측 **[산출물 파일]** 탭에서 \`${relative}\` 내용을 바로 확인하실 수 있습니다.`
           });
         }
 
         saveState(state);
+        const usageSummary = summarizeLedgerEvents(state.usageEvents);
+        const quotas = await fetchSubscriptionQuotas(cliDetection, usageSummary);
         return sendJson(res, 200, {
           task,
           files: listWorkspaceFiles(ws),
-          room
+          room,
+          usageSummary,
+          quotas
         });
       } catch (err) {
         task.status = 'failed';

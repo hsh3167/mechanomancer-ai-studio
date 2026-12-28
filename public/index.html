@@ -51,6 +51,9 @@
       </div>
 
       <footer class="rail-footer">
+        <button id="btn-open-usage" class="secondary-btn" type="button" style="background: var(--bg-studio)">
+          AI별 구독 한도 &amp; 토큰 사용량
+        </button>
         <button id="btn-open-settings" class="secondary-btn" type="button">
           이 방의 작업 폴더 &amp; AI 역할 편집
         </button>
@@ -80,6 +83,7 @@
               2라운드 끝장토론
             </button>
           </div>
+          <button id="btn-top-usage" class="ghost-btn" type="button">토큰·한도</button>
           <button id="btn-top-room-settings" class="ghost-btn" type="button">폴더·역할 변경</button>
           <button id="btn-clear-chat" class="ghost-btn" type="button">대화 비우기</button>
         </div>
@@ -476,6 +480,32 @@
           <button class="small-dark-btn" type="submit">프로젝트 단톡방 만들기</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL 4: Subscription Quota & Token Usage Dashboard -->
+  <div id="modal-usage" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width: 860px">
+      <header class="modal-header">
+        <h3>AI별 구독 한도(5시간·주간) &amp; 실시간 토큰 사용량</h3>
+        <button class="ghost-btn" type="button" data-close-modal="modal-usage">닫기</button>
+      </header>
+      <div class="modal-body">
+        <p style="font-size: 12.5px; color: var(--ink-secondary)">
+          추가 API 과금 없이 <strong>월 구독 한도 내에서 소비된 사용량</strong>을 추적합니다. Windows PC에서 구독 CLI가 연결되면 각 CLI의 공식 5시간/주간 쿼터(<code>muse usage --json</code>, <code>agy -p /usage</code>, Codex 세션 <code>rate_limits</code>)와 스튜디오 누적 입·출력 토큰을 함께 보여줍니다.
+        </p>
+        <div id="usage-dashboard-cards" class="usage-dash-grid"></div>
+      </div>
+      <footer class="modal-footer" style="justify-content: space-between">
+        <button id="btn-reset-usage" class="ghost-btn" type="button" style="color: var(--danger)">
+          스튜디오 누적 토큰 카운터 초기화
+        </button>
+        <div style="display: flex; gap: 8px">
+          <button id="btn-refresh-usage" class="small-dark-btn" type="button">
+            구독 한도 실시간 새로고침
+          </button>
+        </div>
+      </footer>
     </div>
   </div>
 

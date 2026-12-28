@@ -328,6 +328,79 @@ button {
   color: var(--status-sim);
 }
 
+/* Per-Agent Subscription & Token Mini Gauge */
+.agent-usage-box {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border-hairline);
+  cursor: pointer;
+}
+
+.agent-usage-labels {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  margin-bottom: 4px;
+}
+
+.quota-track {
+  width: 100%;
+  height: 5px;
+  background: var(--bg-subtle);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.quota-fill {
+  height: 100%;
+  border-radius: 4px;
+  transition: width 0.25s ease;
+}
+
+.usage-dash-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 780px) {
+  .usage-dash-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.usage-provider-card {
+  padding: 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-chat);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.usage-stat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.usage-stat-row:last-child {
+  border-bottom: none;
+}
+
+.usage-stat-val {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
 /* Toggle Switch */
 .switch {
   position: relative;

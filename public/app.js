@@ -4,11 +4,13 @@ const store = {
   settings: {},
   cliStatus: { clis: {} },
   projectProfiles: {},
-  agents: [], // global base agents with enabled state
+  agents: [],
   rooms: [],
   activeRoomId: null,
   tasks: [],
   files: [],
+  usageSummary: {},
+  quotas: {},
   selectedFilePath: null,
   selectedFileContent: '',
   chatMode: 'debate',
@@ -25,6 +27,29 @@ function escapeHtml(raw) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function formatTokensCompact(n) {
+  const num = Number(n || 0);
+  if (num >= 1000000) return `${(num / 1000000).toFixed(2)}M`;
+  if (num >= 10000) return `${(num / 1000).toFixed(1)}k`;
+  return num.toLocaleString('ko-KR');
+}
+
+function formatResetTime(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('ko-KR', {
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch (_) {
+    return '';
+  }
 }
 
 function renderMarkdown(text) {
@@ -186,7 +211,6 @@ function renderActiveRoomHeader() {
   $('active-room-profile-badge').textContent = prof.shortTag || 'Custom Project';
   $('active-room-topic').textContent = room.topic || '';
 
-  // Update quick mention chips with room-specific role hint
   const eff = getEffectiveRoomAgents(room);
   eff.forEach((a) => {
     const chip = $(`chip-${a.id}`);
@@ -208,6 +232,18 @@ function renderAgents() {
     const cli = clis[agent.id] || {};
     const isLive = execMode !== 'demo_only' && Boolean(cli.installed);
 
+    const ledger = (store.usageSummary && store.usageSummary[agent.id]) || {
+      today: { totalTokens: 0, turns: 0 },
+      fiveHour: { totalTokens: 0, turns: 0 }
+    };
+    const quota = (store.quotas && store.quotas[agent.id]) || {};
+    const pct = quota.fiveHourUsedPct != null ? Math.min(100, Math.max(0, Number(quota.fiveHourUsedPct))) : 0;
+    const barColor = pct >= 80 ? 'var(--danger)' : agent.color;
+    const leftLabel = quota.isEstimatedWindow
+      ? `5h: ${formatTokensCompact(ledger.fiveHour.totalTokens)} tok`
+      : `5h 한도: ${pct}%`;
+    const rightLabel = `오늘 ${formatTokensCompact(ledger.today.totalTokens)} tok (${ledger.today.turns}회)`;
+
     const card = document.createElement('div');
     card.className = `agent-card ${agent.enabled ? '' : 'disabled'}`;
     card.innerHTML = `
@@ -228,6 +264,15 @@ function renderAgents() {
           ${isLive ? `● 구독 CLI 연결됨 (${escapeHtml(cli.variant)})` : '○ 미리보기 (PC에서 CLI 연결)'}
         </span>
       </div>
+      <div class="agent-usage-box" title="클릭하여 AI별 상세 구독 한도 및 토큰 사용량 보기">
+        <div class="agent-usage-labels">
+          <span>${escapeHtml(leftLabel)}</span>
+          <span>${escapeHtml(rightLabel)}</span>
+        </div>
+        <div class="quota-track">
+          <div class="quota-fill" style="width:${pct}%;background:${escapeHtml(barColor)}"></div>
+        </div>
+      </div>
     `;
 
     card.querySelector('input[type="checkbox"]').addEventListener('change', async (e) => {
@@ -237,6 +282,8 @@ function renderAgents() {
       await saveGlobalSettings({ agents: store.agents });
     });
 
+    card.querySelector('.agent-usage-box').addEventListener('click', openUsageModal);
+
     container.appendChild(card);
 
     const modalBadge = $(`guide-status-${agent.id}`);
@@ -245,6 +292,124 @@ function renderAgents() {
       modalBadge.textContent = cli.installed
         ? `설치 감지됨 (${cli.variant})`
         : '본인 Windows PC에서 설치 필요';
+    }
+  }
+}
+
+function renderUsageDashboardCards() {
+  const container = $('usage-dashboard-cards');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const roomAgents = getEffectiveRoomAgents();
+  for (const agent of roomAgents) {
+    const ledger = (store.usageSummary && store.usageSummary[agent.id]) || {
+      fiveHour: { turns: 0, totalTokens: 0 },
+      today: { turns: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cachedTokens: 0, totalTokens: 0 },
+      weekly: { turns: 0, totalTokens: 0 },
+      allTime: { turns: 0, totalTokens: 0 }
+    };
+    const quota = (store.quotas && store.quotas[agent.id]) || {};
+    const pct5h = quota.fiveHourUsedPct != null ? Math.min(100, Math.max(0, Number(quota.fiveHourUsedPct))) : 0;
+    const pctWeek = quota.weeklyUsedPct != null ? Math.min(100, Math.max(0, Number(quota.weeklyUsedPct))) : 0;
+    const reset5h = formatResetTime(quota.fiveHourResetAt);
+    const resetWeek = formatResetTime(quota.weeklyResetAt);
+
+    const card = document.createElement('div');
+    card.className = 'usage-provider-card';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <div style="display:flex;align-items:center;gap:7px">
+          <span class="agent-dot" style="background:${escapeHtml(agent.color)}"></span>
+          <strong style="font-size:14px">${escapeHtml(agent.name)}</strong>
+        </div>
+        <span class="room-tag-pill">${escapeHtml(quota.tier || agent.provider)}</span>
+      </div>
+
+      <div>
+        <div class="agent-usage-labels">
+          <span>5시간 구독 창 ${quota.isEstimatedWindow ? '(토큰 기준 추정)' : '사용률'}</span>
+          <strong>${pct5h}%${reset5h ? ` · 리셋 ${escapeHtml(reset5h)}` : ''}</strong>
+        </div>
+        <div class="quota-track" style="height:7px">
+          <div class="quota-fill" style="width:${pct5h}%;background:${pct5h >= 80 ? 'var(--danger)' : escapeHtml(agent.color)}"></div>
+        </div>
+      </div>
+
+      <div>
+        <div class="agent-usage-labels">
+          <span>주간(7일) 구독 창 ${quota.isEstimatedWindow ? '(토큰 기준 추정)' : '사용률'}</span>
+          <strong>${pctWeek}%${resetWeek ? ` · 리셋 ${escapeHtml(resetWeek)}` : ''}</strong>
+        </div>
+        <div class="quota-track" style="height:7px">
+          <div class="quota-fill" style="width:${pctWeek}%;background:${pctWeek >= 80 ? 'var(--danger)' : escapeHtml(agent.color)}"></div>
+        </div>
+      </div>
+
+      <div style="margin-top:2px">
+        <div class="usage-stat-row">
+          <span>최근 5시간 토큰</span>
+          <span class="usage-stat-val">${ledger.fiveHour.totalTokens.toLocaleString('ko-KR')} tok (${ledger.fiveHour.turns}회)</span>
+        </div>
+        <div class="usage-stat-row">
+          <span>오늘 총 토큰</span>
+          <span class="usage-stat-val">${ledger.today.totalTokens.toLocaleString('ko-KR')} tok (${ledger.today.turns}회)</span>
+        </div>
+        <div class="usage-stat-row">
+          <span style="color:var(--ink-muted)">↳ 오늘 입력 / 출력</span>
+          <span class="usage-stat-val" style="font-size:11px">
+            ${ledger.today.inputTokens.toLocaleString('ko-KR')} / ${ledger.today.outputTokens.toLocaleString('ko-KR')}
+          </span>
+        </div>
+        <div class="usage-stat-row">
+          <span style="color:var(--ink-muted)">↳ 추론 / 캐시 절약</span>
+          <span class="usage-stat-val" style="font-size:11px">
+            ${ledger.today.reasoningTokens.toLocaleString('ko-KR')} / ${ledger.today.cachedTokens.toLocaleString('ko-KR')}
+          </span>
+        </div>
+        <div class="usage-stat-row">
+          <span>최근 7일(주간) 누적</span>
+          <span class="usage-stat-val">${ledger.weekly.totalTokens.toLocaleString('ko-KR')} tok</span>
+        </div>
+        <div class="usage-stat-row">
+          <span>전체 누적 토큰</span>
+          <span class="usage-stat-val">${ledger.allTime.totalTokens.toLocaleString('ko-KR')} tok</span>
+        </div>
+      </div>
+
+      <div style="font-size:11px;color:var(--ink-muted);line-height:1.4">
+        ${escapeHtml(quota.rawNote || '')}
+      </div>
+    `;
+    container.appendChild(card);
+  }
+}
+
+async function openUsageModal() {
+  renderUsageDashboardCards();
+  $('modal-usage').classList.remove('hidden');
+  await refreshUsageFromServer();
+}
+
+async function refreshUsageFromServer() {
+  const btn = $('btn-refresh-usage');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '조회 중...';
+  }
+  try {
+    const res = await fetch('/api/usage');
+    const data = await res.json();
+    if (res.ok) {
+      store.usageSummary = data.usageSummary || {};
+      store.quotas = data.quotas || {};
+      renderAgents();
+      renderUsageDashboardCards();
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '구독 한도 실시간 새로고침';
     }
   }
 }
@@ -327,6 +492,15 @@ function createMessageDom(msg) {
       ? '<span class="msg-round-tag" style="color:var(--status-ok)">구독 CLI</span>'
       : '';
 
+  let tokenBadge = '';
+  if (msg.usage && msg.usage.totalTokens > 0) {
+    const u = msg.usage;
+    const tip = `입력 ${(u.inputTokens || 0).toLocaleString('ko-KR')} · 출력 ${(u.outputTokens || 0).toLocaleString('ko-KR')}${
+      u.reasoningTokens ? ` · 추론 ${u.reasoningTokens.toLocaleString('ko-KR')}` : ''
+    }${u.cachedTokens ? ` · 캐시 ${u.cachedTokens.toLocaleString('ko-KR')}` : ''}`;
+    tokenBadge = `<span class="msg-round-tag" title="${escapeHtml(tip)}">${u.totalTokens.toLocaleString('ko-KR')} tok</span>`;
+  }
+
   row.innerHTML = `
     <div class="msg-meta">
       <span class="agent-dot" style="background:${escapeHtml(msg.color || agentMeta.color)}"></span>
@@ -336,6 +510,7 @@ function createMessageDom(msg) {
       </span>
       ${roundBadge}
       ${srcLabel}
+      ${tokenBadge}
       <span class="msg-time">${formatTime(msg.timestamp)}</span>
     </div>
     <div class="msg-bubble">${renderMarkdown(msg.content)}</div>
@@ -720,6 +895,10 @@ async function sendGroupChatMessage(rawText) {
         liveBubbles.delete(payload.message.id);
         renderRooms();
         streamEl.scrollTop = streamEl.scrollHeight;
+      } else if (eventName === 'stream_complete') {
+        if (payload.usageSummary) store.usageSummary = payload.usageSummary;
+        if (payload.quotas) store.quotas = payload.quotas;
+        renderAgents();
       }
     };
 
@@ -763,7 +942,10 @@ async function runSingleTask(taskId) {
       const rIdx = store.rooms.findIndex((r) => r.id === data.room.id);
       if (rIdx !== -1) store.rooms[rIdx] = data.room;
     }
+    if (data.usageSummary) store.usageSummary = data.usageSummary;
+    if (data.quotas) store.quotas = data.quotas;
 
+    renderAgents();
     renderTasks();
     renderFiles();
     renderRooms();
@@ -835,6 +1017,8 @@ async function bootstrap() {
   store.activeRoomId = store.rooms[0] ? store.rooms[0].id : null;
   store.tasks = data.tasks || [];
   store.files = data.files || [];
+  store.usageSummary = data.usageSummary || {};
+  store.quotas = data.quotas || {};
 
   populateProfileSelects();
   renderAllForActiveRoom();
@@ -921,7 +1105,6 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   $('btn-run-all-tasks').addEventListener('click', runAllTasks);
-
   $('btn-refresh-files').addEventListener('click', loadFilesForActiveRoom);
 
   $('btn-copy-file').addEventListener('click', async () => {
@@ -943,7 +1126,23 @@ document.addEventListener('DOMContentLoaded', () => {
     URL.revokeObjectURL(a.href);
   });
 
-  // Modals
+  // Usage Dashboard Modal
+  $('btn-open-usage').addEventListener('click', openUsageModal);
+  $('btn-top-usage').addEventListener('click', openUsageModal);
+  $('btn-refresh-usage').addEventListener('click', refreshUsageFromServer);
+  $('btn-reset-usage').addEventListener('click', async () => {
+    if (!confirm('스튜디오에 기록된 누적 토큰 카운터를 0으로 초기화할까요?')) return;
+    const res = await fetch('/api/usage/reset', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      store.usageSummary = data.usageSummary || {};
+      store.quotas = data.quotas || {};
+      renderAgents();
+      renderUsageDashboardCards();
+    }
+  });
+
+  // CLI Guide & Room Settings Modals
   $('btn-open-cli-guide').addEventListener('click', () => {
     refreshCliStatus();
     $('modal-cli-guide').classList.remove('hidden');
@@ -955,7 +1154,6 @@ document.addEventListener('DOMContentLoaded', () => {
   $('btn-top-room-settings').addEventListener('click', openRoomSettingsModal);
   $('btn-edit-from-guide').addEventListener('click', openRoomSettingsModal);
 
-  // When changing team profile dropdown inside Room Settings Modal, auto-fill roles & charter!
   $('setting-room-profile').addEventListener('change', (e) => {
     const prof = store.projectProfiles[e.target.value];
     if (!prof) return;
@@ -1025,7 +1223,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // New Room Creation Modal
   $('btn-new-room').addEventListener('click', () => {
     const prof = store.projectProfiles.software || Object.values(store.projectProfiles)[0];
     if (prof) {
